@@ -1,9 +1,12 @@
 use actix_web::{web, HttpRequest, HttpResponse};
 
+use crate::access::perm;
 use crate::console::control;
 use crate::error::AppError;
 use crate::middleware::api_key_auth;
 use crate::middleware::auth::AuthUser;
+use crate::middleware::permission::Require;
+use crate::routes::console::{queue_power_action, start_stopped_server};
 use crate::AppState;
 
 /// Validate API key from X-API-Key header (called at the start of each handler)
@@ -141,30 +144,24 @@ async fn server_running(
     })))
 }
 
-/// POST /api/v1/restart — requires auth + API key
+/// POST /api/v1/restart — requires an API key and the `console.power`
+/// permission.
+///
+/// Restarting kicks everyone off the server, so it is a staff action, exactly
+/// as the panel's power buttons are; it goes through the same path they do.
 async fn restart_server(
     req: HttpRequest,
     state: web::Data<AppState>,
-    _auth: AuthUser,
+    actor: Require<perm::ConsolePower>,
 ) -> Result<HttpResponse, AppError> {
     require_api_key(&req, &state).await?;
 
-    // Queued for the `mc-control` sidecar rather than run here: the API holds
-    // no Docker socket, so an RCE in this process cannot reach the daemon.
-    control::request(
-        &state.config.control_dir,
-        control::PowerAction::Restart,
-        &control::new_job_id(),
-    )
-        .await
-        .map_err(|e| {
-            log::error!("Error queueing restart for the sidecar: {}", e);
-            AppError::Internal("Failed to restart Minecraft server.".to_string())
-        })?;
+    let (job, _) =
+        queue_power_action(&state, &actor.username, control::PowerAction::Restart).await?;
 
-    log::info!("Server restart queued.");
     Ok(HttpResponse::Accepted().json(serde_json::json!({
-        "message": "Minecraft server restart queued."
+        "message": "Minecraft server restart queued.",
+        "job": job,
     })))
 }
 
@@ -172,25 +169,10 @@ async fn restart_server(
 async fn start_server(
     req: HttpRequest,
     state: web::Data<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<HttpResponse, AppError> {
     require_api_key(&req, &state).await?;
-
-    control::request(
-        &state.config.control_dir,
-        control::PowerAction::Start,
-        &control::new_job_id(),
-    )
-        .await
-        .map_err(|e| {
-            log::error!("Error queueing start for the sidecar: {}", e);
-            AppError::Internal("Failed to start Minecraft server.".to_string())
-        })?;
-
-    log::info!("Server start queued.");
-    Ok(HttpResponse::Accepted().json(serde_json::json!({
-        "message": "Server start queued"
-    })))
+    start_stopped_server(&state, &auth.username).await
 }
 
 pub fn configure(cfg: &mut web::ServiceConfig) {

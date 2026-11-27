@@ -3,7 +3,7 @@ use actix_web::web;
 mod access;
 mod account;
 mod admin;
-mod common;
+pub(crate) mod common;
 mod dashboard;
 mod email;
 mod games;

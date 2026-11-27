@@ -246,6 +246,28 @@ async fn power(
         AppError::BadRequest("Unknown action; expected start, stop or restart".to_string())
     })?;
 
+    let (job, phase) = queue_power_action(&state, &admin.username, action).await?;
+
+    Ok(HttpResponse::Accepted().json(serde_json::json!({
+        "job": job,
+        "action": action.as_str(),
+
+        "phase": phase.as_str(),
+    })))
+}
+
+/// Starts, stops or restarts the server on behalf of `username`, and returns
+/// the job to follow it by.
+///
+/// Every route that changes the server's power state goes through here, so
+/// each one gets the same treatment: refused while a season is being ended,
+/// recorded in the console audit log before anything happens, and a world
+/// save first where the action stops the server. Callers decide who may ask.
+pub(crate) async fn queue_power_action(
+    state: &web::Data<AppState>,
+    username: &str,
+    action: PowerAction,
+) -> Result<(String, Phase), AppError> {
     // Ending a season stops and starts the server itself, and deletes the
     // world while it is down; a start from here in the middle would race it.
     if crate::season::end::is_running() {
@@ -254,9 +276,16 @@ async fn power(
         ));
     }
 
-    log::info!("console power action by {}: {}", admin.username, action.as_str());
+    log::info!("console power action by {}: {}", username, action.as_str());
 
-    let record = audit_or_refuse(&state, &admin, Kind::Power, action.as_str(), None).await?;
+    let record = audit::begin(&state.pool, username, Kind::Power, action.as_str(), None)
+        .await
+        .map_err(|e| {
+            log::error!("console: refusing to {} unrecorded: {e}", action.as_str());
+            AppError::Internal(
+                "The action was not run: it could not be recorded in the audit log".to_string(),
+            )
+        })?;
 
     let phase = if action.saves_first() {
         Phase::Saving
@@ -271,11 +300,38 @@ async fn power(
         run_power_action(worker, record, action, worker_job).await;
     });
 
-    Ok(HttpResponse::Accepted().json(serde_json::json!({
-        "job": job,
-        "action": action.as_str(),
+    Ok((job, phase))
+}
 
-        "phase": phase.as_str(),
+/// Starts the server for any signed-in player, but only when it is stopped.
+///
+/// "Start the server" is a documented player feature (`POST /api/startserver`
+/// and `/api/v1/startserver`). It needs no permission, so it must not be able
+/// to do anything a start could not undo: it is refused unless the sidecar
+/// reports the server as stopped, which rules out restarting a running server
+/// and racing a stop or restart already under way, and it shares the season
+/// lock and audit trail with the panel's power buttons.
+pub(crate) async fn start_stopped_server(
+    state: &web::Data<AppState>,
+    username: &str,
+) -> Result<HttpResponse, AppError> {
+    match control::status(&state.config.control_dir).await {
+        control::ServerState::Stopped => {}
+        control::ServerState::Running => {
+            return Err(AppError::Conflict("The server is already running".to_string()));
+        }
+        control::ServerState::Unknown => {
+            return Err(AppError::ServiceUnavailable(
+                "Server control is unavailable right now".to_string(),
+            ));
+        }
+    }
+
+    let (job, _) = queue_power_action(state, username, PowerAction::Start).await?;
+
+    Ok(HttpResponse::Accepted().json(serde_json::json!({
+        "message": "Server start queued",
+        "job": job,
     })))
 }
 

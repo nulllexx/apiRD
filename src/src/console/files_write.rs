@@ -618,7 +618,7 @@ pub(crate) fn java_properties(text: &str) -> Vec<(String, String)> {
     let mut continuing = false;
 
     for line in text.split('\n') {
-        let line = line.trim_start_matches([' ', '\t', '\x0c']);
+        let line = line.trim_start_matches(is_java_whitespace);
         if continuing {
             logical.push_str(line);
         } else {
@@ -642,6 +642,19 @@ pub(crate) fn java_properties(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Whitespace as `java.util.Properties` means it: space, tab and form feed,
+/// nothing else.
+///
+/// Not `char::is_whitespace`. That also matches vertical tab, NBSP, U+2028
+/// and the rest, which Java keeps as part of the key or value -- so
+/// `rcon.password<VT>=x` would be `rcon.password` here and a different key to
+/// the server, and `online-mode=<VT>true` would read `true` here and `false`
+/// there. Either difference lets an edit through the lock that Java then
+/// applies.
+fn is_java_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0c')
+}
+
 fn parse_property(line: &str) -> (String, String) {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
@@ -649,18 +662,18 @@ fn parse_property(line: &str) -> (String, String) {
         match chars[i] {
             '\\' => i += 2,
             '=' | ':' => break,
-            c if c.is_whitespace() => break,
+            c if is_java_whitespace(c) => break,
             _ => i += 1,
         }
     }
     let key_end = i.min(chars.len());
     let mut j = key_end;
-    while j < chars.len() && chars[j].is_whitespace() {
+    while j < chars.len() && is_java_whitespace(chars[j]) {
         j += 1;
     }
     if j < chars.len() && (chars[j] == '=' || chars[j] == ':') {
         j += 1;
-        while j < chars.len() && chars[j].is_whitespace() {
+        while j < chars.len() && is_java_whitespace(chars[j]) {
             j += 1;
         }
     }
@@ -947,6 +960,29 @@ mod tests {
             |t: &str| format!("{t}online\\u002Dmode=false\n"),
             |t: &str| format!("{t}online-\\\n    mode=false\n"),
             |t: &str| format!("{t}  online-mode : false\n"),
+        ];
+        for edit in edits {
+            let why = rejected(s.edit("server.properties", edit));
+            assert!(why.contains("can't be changed from the panel"), "{why}");
+        }
+        assert_eq!(s.read("server.properties"), PROPS);
+    }
+
+    /// Whitespace Java does not treat as whitespace. Each of these used to be
+    /// accepted: the lock read the key or value one way, the server another.
+    #[test]
+    fn locked_server_properties_cannot_change_through_unicode_whitespace() {
+        let s = Scratch::new();
+        s.write("server.properties", PROPS.as_bytes());
+        let edits: [fn(&str) -> String; 5] = [
+            // A new password, then the masked line with its key padded: the
+            // padded key is a different key to Java, so the new one wins.
+            |t: &str| t.replace("rcon.password=********", "rcon.password=mine\nrcon.password\x0b=********"),
+            |t: &str| t.replace("online-mode=true", "online-mode=false\nonline-mode\u{a0}=true"),
+            // Java reads "\x0btrue" as false.
+            |t: &str| t.replace("online-mode=true", "online-mode=\x0btrue"),
+            |t: &str| t.replace("online-mode=true", "online-mode=\u{2028}true"),
+            |t: &str| t.replace("online-mode=true", "online-mode\u{85}=true"),
         ];
         for edit in edits {
             let why = rejected(s.edit("server.properties", edit));

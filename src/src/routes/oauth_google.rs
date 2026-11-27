@@ -741,6 +741,11 @@ async fn complete(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::BadRequest("Missing username".to_string()))?;
+    if !crate::routes::auth::common::valid_username(username) {
+        return Err(AppError::BadRequest(
+            crate::routes::auth::common::USERNAME_RULE.to_string(),
+        ));
+    }
 
     let hwid = body
         .hwid

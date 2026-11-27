@@ -21,6 +21,24 @@ pub(crate) fn get_rate_limiter_ip(req: &HttpRequest) -> std::net::IpAddr {
         .unwrap_or_else(|| "127.0.0.1".parse().unwrap())
 }
 
+/// Whether a new account may take this username.
+///
+/// Usernames are Minecraft player names (they go into `authedPlayers.json`),
+/// so they follow Mojang's rule: 3 to 16 letters, digits or underscores. That
+/// also keeps them safe everywhere else they end up -- folder names under the
+/// project storage, RCON arguments, email text. Before this, any string was
+/// accepted, including `/mcserver/config` and `../../x`, which the project
+/// routes joined onto their storage path.
+///
+/// Only applied to new accounts; existing names are not re-checked here.
+pub(crate) fn valid_username(name: &str) -> bool {
+    (3..=16).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(crate) const USERNAME_RULE: &str =
+    "Usernames are 3 to 16 characters: letters, numbers and underscores.";
+
 /// Read, update, and write the authedPlayers.json file with advisory locking.
 pub(crate) fn update_authed_players_file<F>(path: &str, update_fn: F)
 where
@@ -172,6 +190,19 @@ fn num_cpus_hint() -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn usernames_follow_the_minecraft_rule() {
+        for ok in ["Steve", "abc", "a_b_c_123", "ABCDEFGHIJKLMNOP"] {
+            assert!(valid_username(ok), "{ok}");
+        }
+        for bad in [
+            "", "ab", "ABCDEFGHIJKLMNOPQ", "/mcserver/config", "../../x", "./alice", "a/b",
+            "a b", "a.b", "a\\b", "ab\0", "Stevé",
+        ] {
+            assert!(!valid_username(bad), "{bad:?}");
+        }
+    }
 
     /// A scratch file that cleans itself up, named per-test to avoid collisions.
     struct TempFile(std::path::PathBuf);

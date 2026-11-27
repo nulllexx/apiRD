@@ -220,7 +220,11 @@ services:
       - "29708:29708"
       - "29709:29709"
       - "29710:29710"
-      - "29875:29875"
+      # RCON. Loopback only: the API (network_mode: host) reaches it at
+      # 127.0.0.1:29875, and nothing else should. RCON is the whole server
+      # console behind one password, so published on every interface it was
+      # open to password guessing from the internet.
+      - "127.0.0.1:29875:29875"
     # The image's own entrypoint runs mc-server-runner, which holds the server's
     # stdin, traps SIGTERM and sends it the `stop` command -- the server's real
     # shutdown path, rather than a JVM shutdown hook racing the process exit.

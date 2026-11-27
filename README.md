@@ -137,6 +137,9 @@ The chat app's AI (`ai_gc_app_RD`) connects through its agent's `mcp.json`, with
 | `DELETE /api/account/mcp/tokens/{id}` | session | Revoke one of your tokens |
 | `GET /api/account/mcp/activity` | session | The tools your tokens called |
 
+## Project pages
+Players with project access upload web pages that nginx serves from `/raindrippy/projects/public/` (`src/src/routes/projects.rs`). On the same origin as the site, a page's scripts could call the API as whoever opens it, staff included. **nginx must serve that folder with `Content-Security-Policy: sandbox …` (without `allow-same-origin`)**, which puts each page in its own origin; the site's nginx config (kept privately) does this in its projects location, with `^~` so the static-asset regex can't serve project files without it. Pages keep scripts, forms and popups but have no cookies or localStorage.
+
 ## Deployment
 Locally, you need to create a `.env` file (see the structure of the env example file) in the src folder & run `cargo run`.
 For production purposes, we use a GitHub actions workflow that builds the Docker image, pushes it to GHCR and uploads & updates it to our server.

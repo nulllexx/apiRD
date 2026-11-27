@@ -3,7 +3,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
 
-use crate::console::control;
+use crate::routes::console::start_stopped_server;
 use crate::error::AppError;
 use crate::middleware::auth::AuthUser;
 use crate::AppState;
@@ -20,30 +20,16 @@ pub struct GameDetails {
     pub executable: String, // The exact name of the .exe inside the zip (e.g., "Game.exe")
 }
 
-/// POST /startserver
+/// POST /startserver — any signed-in player may start a stopped server.
+/// See [`start_stopped_server`] for what keeps that safe.
 pub(super) async fn start_server(
     req: HttpRequest,
     state: web::Data<AppState>,
     limiter: web::Data<RateLimiter>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<HttpResponse, AppError> {
     check_rate_limit(&req, &limiter)?;
-
-    // Queued for the `mc-control` sidecar. This container holds no Docker
-    // socket, so it cannot (and must not) drive the daemon itself.
-    control::request(
-        &state.config.control_dir,
-        control::PowerAction::Start,
-        &control::new_job_id(),
-    )
-        .await
-        .map_err(|e| {
-            log::error!("Error queueing start for the sidecar: {}", e);
-            AppError::Internal("Error starting server".to_string())
-        })?;
-
-    log::info!("Server start queued.");
-    Ok(HttpResponse::Accepted().json(json!({ "message": "Server start queued" })))
+    start_stopped_server(&state, &auth.username).await
 }
 
 /// GET /fetch-worlds

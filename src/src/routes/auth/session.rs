@@ -76,6 +76,9 @@ pub(super) async fn register(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::BadRequest("Missing username or password".to_string()))?;
+    if !valid_username(username) {
+        return Err(AppError::BadRequest(USERNAME_RULE.to_string()));
+    }
     let password = body
         .password
         .as_deref()

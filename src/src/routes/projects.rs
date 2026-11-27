@@ -53,6 +53,47 @@ async fn get_user_usage_bytes(pool: &sqlx::MySqlPool, user_id: &str) -> Result<i
 }
 
 // ---------------------------------------------------------------------------
+// Helper: the account's folder under the storage base
+// ---------------------------------------------------------------------------
+
+/// The folder holding an account's projects, or `None` when the username is
+/// not a plain folder name.
+///
+/// `Path::join` replaces the base outright when given an absolute path and
+/// follows `..`, so a username like `/mcserver/config` or `../../x` used to
+/// put project folders and uploads anywhere this process can write, and
+/// `./alice` landed in Alice's folder. New usernames are restricted at
+/// registration; this also covers accounts made before that.
+fn user_dir(storage_base: &str, username: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(username).components();
+    let plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !plain || username.starts_with('.') || username.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    Some(Path::new(storage_base).join(username))
+}
+
+fn unusable_username() -> AppError {
+    AppError::Forbidden(
+        "Projects aren't available for this username; please contact staff.".to_string(),
+    )
+}
+
+/// Uploads, like creating a project, need project access. Checked on each
+/// upload rather than only when the project was made, so taking the access
+/// away stops new files going up.
+fn require_project_access(user: &UserRow) -> Result<(), AppError> {
+    if user.is_projallowed {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("Project uploads not allowed".to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helper: scan user dir for the sub-directory whose metadata.json matches projectId
 // ---------------------------------------------------------------------------
 
@@ -61,7 +102,7 @@ async fn find_project_dir_for_user(
     username: &str,
     project_id: &str,
 ) -> Option<PathBuf> {
-    let user_dir = Path::new(storage_base).join(username);
+    let user_dir = user_dir(storage_base, username)?;
     let mut entries = match tokio::fs::read_dir(&user_dir).await {
         Ok(e) => e,
         Err(_) => return None,
@@ -89,9 +130,8 @@ async fn find_project_dir_for_user(
 // Helper: find the next numbered sub-directory index for a user
 // ---------------------------------------------------------------------------
 
-async fn next_user_project_index(storage_base: &str, username: &str) -> u64 {
-    let user_dir = Path::new(storage_base).join(username);
-    let mut entries = match tokio::fs::read_dir(&user_dir).await {
+async fn next_user_project_index(user_dir: &Path) -> u64 {
+    let mut entries = match tokio::fs::read_dir(user_dir).await {
         Ok(e) => e,
         Err(_) => return 1,
     };
@@ -160,6 +200,10 @@ async fn create_project(
     if body.name.is_empty() {
         return Err(AppError::BadRequest("Missing project name".to_string()));
     }
+    // Before anything is stored, so a refused name leaves no project row
+    // behind without a folder.
+    let user_dir = user_dir(&state.config.storage_base, &user.username)
+        .ok_or_else(unusable_username)?;
 
     // Enforce project limit
     let (count,): (i64,) =
@@ -192,10 +236,9 @@ async fn create_project(
     .await?;
 
     // Create filesystem directory
-    let user_dir = Path::new(&state.config.storage_base).join(&user.username);
     tokio::fs::create_dir_all(&user_dir).await?;
 
-    let index = next_user_project_index(&state.config.storage_base, &user.username).await;
+    let index = next_user_project_index(&user_dir).await;
     let project_dir = user_dir.join(index.to_string());
     tokio::fs::create_dir_all(&project_dir).await?;
 
@@ -400,6 +443,7 @@ async fn upload_file(
     mut payload: Multipart,
 ) -> Result<HttpResponse, AppError> {
     let user = get_user_by_req(&state.pool, &auth).await?;
+    require_project_access(&user)?;
     let project_id = path.into_inner();
 
     // Verify project belongs to user
@@ -606,6 +650,7 @@ async fn replace_file(
     mut payload: Multipart,
 ) -> Result<HttpResponse, AppError> {
     let user = get_user_by_req(&state.pool, &auth).await?;
+    require_project_access(&user)?;
     let (project_id, file_id) = path.into_inner();
 
     // Verify file belongs to user's project
@@ -868,4 +913,21 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                 web::get().to(get_public_file),
             ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_username_cannot_leave_the_storage_folder() {
+        let base = "/srv/projects";
+        assert_eq!(user_dir(base, "alice"), Some(PathBuf::from("/srv/projects/alice")));
+        for bad in [
+            "", ".", "..", "./alice", "../x", "../../etc", "/mcserver/config", "a/b", "a\\b",
+            ".hidden", "a\0b",
+        ] {
+            assert_eq!(user_dir(base, bad), None, "{bad:?}");
+        }
+    }
 }
