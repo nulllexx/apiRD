@@ -306,7 +306,7 @@ test('a live poll shows its remaining time and an End early button', () => {
 
     assert.match(card.querySelector('.poll-state').textContent, /Live/);
     assert.match(card.querySelector('.poll-state').textContent, /closes in/);
-    assert.ok(card.querySelector('.btn-danger'), 'a live poll can be ended');
+    assert.ok(card.querySelector('.poll-end-btn'), 'a live poll can be ended');
 });
 
 test('a permanent poll says so rather than showing a countdown', () => {
@@ -324,7 +324,7 @@ test('a finished poll loses the End button and says how it finished', () => {
 
     const early = ctx.renderPoll(poll({ live: false, endedEarly: true, endedAt: at }));
     assert.match(early.querySelector('.poll-state').textContent, /^Ended early/);
-    assert.ok(!early.querySelector('.btn-danger'), 'a closed poll cannot be ended again');
+    assert.ok(!early.querySelector('.poll-end-btn'), 'a closed poll cannot be ended again');
 
     const expired = ctx.renderPoll(poll({ live: false, endedAt: null, closesAt: at }));
     assert.match(expired.querySelector('.poll-state').textContent, /^Closed/);
@@ -642,7 +642,7 @@ test('a timed live poll offers Add time, a permanent or closed one does not', ()
         'a permanent poll has no closing time to move');
     assert.ok(!ctx.renderPoll(poll({ live: false })).querySelector('.poll-extend-btn'),
         'a closed poll is not reopened from here');
-    assert.ok(ctx.renderPoll(poll()).querySelector('.btn-danger'), 'End early is still there');
+    assert.ok(ctx.renderPoll(poll()).querySelector('.poll-end-btn'), 'End early is still there');
 });
 
 test('an extended poll says so, live or closed', () => {
@@ -749,4 +749,82 @@ test('declining the confirmation ends nothing', async () => {
 
     await ctx.endPoll(poll(), { disabled: false });
     assert.ok(!called, 'saying no must not still end the poll');
+});
+
+// ---------------------------------------------------------------------------
+// Deleting a poll
+// ---------------------------------------------------------------------------
+
+test('every poll can be deleted, live or closed', () => {
+    const { ctx } = setup();
+
+    assert.ok(ctx.renderPoll(poll()).querySelector('.poll-delete-btn'), 'a live poll');
+    assert.ok(ctx.renderPoll(poll({ live: false, endedEarly: true })).querySelector('.poll-delete-btn'),
+        'an ended poll');
+    assert.ok(ctx.renderPoll(poll({ closesAt: null })).querySelector('.poll-delete-btn'),
+        'a permanent poll');
+});
+
+test('deleting asks first, sends the panel header, then refreshes both lists', async () => {
+    let sent = null;
+    let listed = 0;
+    let asked = null;
+
+    const { ctx, alertText } = setup(async (url, init) => {
+        if (init && init.method === 'DELETE') {
+            sent = { url, init };
+            return { ok: true, json: async () => ({ deleted: 1 }) };
+        }
+        listed++;
+        return { ok: true, json: async () => ({ polls: [], page: 1, pages: 1, total: 0 }) };
+    });
+    ctx.askConfirm = async opts => { asked = opts; return true; };
+
+    await ctx.deletePoll(poll({ voters: 3 }), { disabled: false });
+
+    assert.ok(asked && asked.danger, 'a delete is confirmed as a dangerous action');
+    assert.match(asked.body, /3 voters' answers/, 'the confirmation says what is lost');
+    assert.equal(sent.url, '/api/admin/polls/1');
+    assert.equal(sent.init.headers['X-RD-Panel'], '1', 'the server refuses a delete without it');
+    assert.equal(listed, 2, 'the poll may have been in either list');
+    assert.equal(alertText(), 'Poll deleted.');
+});
+
+test('one voter reads as one voter in the delete confirmation', async () => {
+    let asked = null;
+    const { ctx } = setup(async () => ({ ok: true, json: async () => ({ polls: [] }) }));
+    ctx.askConfirm = async opts => { asked = opts; return false; };
+
+    await ctx.deletePoll(poll({ voters: 1 }), { disabled: false });
+    assert.match(asked.body, /1 voter's answer/);
+});
+
+test('declining the confirmation deletes nothing', async () => {
+    let called = false;
+    const { ctx } = setup(async () => {
+        called = true;
+        return { ok: true, json: async () => ({}) };
+    });
+    ctx.askConfirm = async () => false;
+
+    await ctx.deletePoll(poll(), { disabled: false });
+    assert.ok(!called, 'saying no must not still delete the poll');
+});
+
+test('a refused delete says why, frees the button and redraws', async () => {
+    let listed = 0;
+    const { ctx, alertText } = setup(async (url, init) => {
+        if (init && init.method === 'DELETE') {
+            return { ok: false, status: 404, json: async () => ({ error: 'Poll not found' }) };
+        }
+        listed++;
+        return { ok: true, json: async () => ({ polls: [], page: 1, pages: 1, total: 0 }) };
+    });
+    const button = { disabled: false };
+
+    await ctx.deletePoll(poll(), button);
+
+    assert.equal(alertText(), 'Poll not found');
+    assert.equal(button.disabled, false);
+    assert.equal(listed, 2, 'someone else may have deleted it; the lists should say so');
 });

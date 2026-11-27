@@ -271,7 +271,7 @@ async fn poll_routes_reject_anonymous_callers() {
         );
     }
 
-    // Ending a poll early is the one destructive verb here.
+    // The two destructive verbs: ending a poll early, and deleting one.
     let req = test::TestRequest::post()
         .uri("/api/admin/polls/1/end")
         .to_request();
@@ -280,6 +280,18 @@ async fn poll_routes_reject_anonymous_callers() {
         resp.status(),
         StatusCode::UNAUTHORIZED,
         "POST /api/admin/polls/{{id}}/end must require an admin session"
+    );
+
+    // With the panel header, so it is the missing session that refuses it.
+    let req = test::TestRequest::delete()
+        .uri("/api/admin/polls/1")
+        .insert_header(("X-RD-Panel", "1"))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "DELETE /api/admin/polls/{{id}} must require an admin session"
     );
 }
 
@@ -836,7 +848,8 @@ async fn incidents_endpoint_returns_json_array() {
 
 
 /// The full life of a poll, against a real database: open it, vote, change
-/// that vote, be refused when excluded, end it early, and be refused after.
+/// that vote, be refused when excluded, end it early, be refused after, and
+/// finally delete it.
 ///
 /// This is the first test here that *writes*. The read-only tests above prove
 /// a response shape; a poll's whole risk surface is on the write side — a
@@ -1171,6 +1184,62 @@ async fn a_poll_can_be_opened_voted_on_changed_and_ended() {
     assert_eq!(
         test::call_service(&app, req).await.status(),
         StatusCode::BAD_REQUEST
+    );
+
+    // ------------------------------------------------------------- delete it
+    //
+    // Unlike ending, deleting takes the results with it, so it is refused
+    // unless the panel sent it and the caller manages polls -- and when it
+    // goes through, nothing of the poll is left behind in any table.
+    let delete = |cookie: actix_web::cookie::Cookie<'static>, panel: bool| {
+        let req = test::TestRequest::delete()
+            .uri(&format!("/api/admin/polls/{poll_id}"))
+            .cookie(cookie);
+        let req = if panel { req.insert_header(("X-RD-Panel", "1")) } else { req };
+        req.to_request()
+    };
+
+    assert_eq!(
+        test::call_service(&app, delete(admin.clone(), false)).await.status(),
+        StatusCode::FORBIDDEN,
+        "a delete the panel did not send must be refused"
+    );
+    assert_eq!(
+        test::call_service(&app, delete(member.clone(), true)).await.status(),
+        StatusCode::FORBIDDEN,
+        "deleting needs polls.manage"
+    );
+
+    let resp = test::call_service(&app, delete(admin.clone(), true)).await;
+    let status = resp.status();
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "deleting the poll failed: {body}");
+    assert_eq!(body["deleted"], poll_id);
+
+    for table in ["polls", "poll_options", "poll_audience", "poll_exclusions", "poll_votes"] {
+        let column = if table == "polls" { "id" } else { "poll_id" };
+        let (left,): (i64,) =
+            sqlx::query_as(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?"))
+                .bind(poll_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count leftovers");
+        assert_eq!(left, 0, "a deleted poll left rows behind in {table}");
+    }
+
+    let req = test::TestRequest::get()
+        .uri(&format!("/api/polls/{poll_id}"))
+        .cookie(member.clone())
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, req).await.status(),
+        StatusCode::NOT_FOUND,
+        "a deleted poll is gone for voters too"
+    );
+    assert_eq!(
+        test::call_service(&app, delete(admin.clone(), true)).await.status(),
+        StatusCode::NOT_FOUND,
+        "deleting it twice says it is not there"
     );
 
     clean(pool).await;

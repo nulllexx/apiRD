@@ -4,9 +4,9 @@
 //! verbs never share a path shape with `/{id}` and no route-ordering trap can
 //! develop:
 //!
-//!   * `/api/admin/polls` — create, browse live and past, end early. Gated by
-//!     `Require<perm::PollsManage>`, which re-checks the database rather than
-//!     trusting a token whose expiry is never validated.
+//!   * `/api/admin/polls` — create, browse live and past, end early, extend,
+//!     delete. Gated by `Require<perm::PollsManage>`, which re-checks the
+//!     database rather than trusting a token whose expiry is never validated.
 //!   * `/api/polls` — what the player-facing frontend calls: which polls I may
 //!     answer, what one says, whether I may vote on it, and casting a vote.
 //!
@@ -20,7 +20,7 @@
 //! directly; hiding it there too would mean storing bare counters, which would
 //! make a cast vote final.
 
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,7 @@ use crate::access::perm;
 use crate::middleware::permission::Require;
 use crate::middleware::auth::AuthUser;
 use crate::polls::{self, Audience, Duration, Flags, MAX_OPTIONS, MIN_OPTIONS};
+use crate::routes::console::require_panel_header;
 use crate::AppState;
 
 /// Polls per page, in both the live and past lists.
@@ -1187,6 +1188,56 @@ async fn end_poll(
         .ok_or_else(|| AppError::NotFound("Poll not found".to_string()))
 }
 
+/// DELETE /api/admin/polls/{id} — remove a poll outright (admin only)
+///
+/// For a poll that should never have existed -- a typo in the question, the
+/// wrong audience, a test -- rather than one that has simply run its course:
+/// ending keeps the results, this does not. The poll and everything recorded
+/// for it go together, since every poll table cascades from `polls`: its
+/// options, audiences, exclusions and every vote cast. Live and past polls
+/// alike; there is no undo.
+///
+/// Panel only, like the file and season writes: it destroys data no backup
+/// keeps, so a request the panel did not send is refused.
+async fn delete_poll(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    admin: Require<perm::PollsManage>,
+    path: web::Path<i64>,
+) -> Result<HttpResponse, AppError> {
+    require_panel_header(&req, "Polls can only be deleted from the admin panel")?;
+
+    let poll_id = path.into_inner();
+    // Read first so the log says what was lost: the poll itself is gone after.
+    let row = load_one(&state.pool, poll_id).await?;
+    let (voters,): (i64,) =
+        sqlx::query_as("SELECT COUNT(DISTINCT user_id) FROM poll_votes WHERE poll_id = ?")
+            .bind(poll_id)
+            .fetch_one(&state.pool)
+            .await?;
+
+    let result = sqlx::query("DELETE FROM polls WHERE id = ?")
+        .bind(poll_id)
+        .execute(&state.pool)
+        .await?;
+
+    // Someone else deleted it between the read and here.
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound("Poll not found".to_string()));
+    }
+
+    log::info!(
+        "poll {} ({:?}, created by {}, {} voters) deleted by {}",
+        poll_id,
+        row.title,
+        row.created_by,
+        voters,
+        admin.username
+    );
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "deleted": poll_id })))
+}
+
 // Helpers for extending
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Extension {
@@ -1272,6 +1323,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         web::scope("/admin/polls")
             .route("", web::post().to(create_poll))
             .route("", web::get().to(list_polls_admin))
+            .route("/{id}", web::delete().to(delete_poll))
             .route("/{id}/end", web::post().to(end_poll))
             .route("/{id}/extend", web::post().to(extend_poll)),
     )

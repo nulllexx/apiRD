@@ -8338,21 +8338,30 @@
 
         foot.appendChild(meta);
 
-        if (poll.live) {
-            const actions = document.createElement('div');
-            actions.className = 'poll-actions';
+        const actions = document.createElement('div');
+        actions.className = 'poll-actions';
 
+        if (poll.live) {
             if (poll.closesAt) actions.appendChild(pollExtendControl(poll));
 
             const end = document.createElement('button');
             end.type = 'button';
-            end.className = 'btn btn-danger';
+            end.className = 'btn btn-danger poll-end-btn';
             end.textContent = 'End early';
             end.addEventListener('click', () => endPoll(poll, end));
             actions.appendChild(end);
-
-            foot.appendChild(actions);
         }
+
+        // Live or past: for a poll that should never have been opened.
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn btn-danger poll-delete-btn';
+        del.textContent = 'Delete';
+        del.setAttribute('aria-label', `Delete "${poll.title}"`);
+        del.addEventListener('click', () => deletePoll(poll, del));
+        actions.appendChild(del);
+
+        foot.appendChild(actions);
 
         card.appendChild(foot);
         return card;
@@ -8461,6 +8470,40 @@
             button.disabled = false;
             pollAlert(err.message || 'Could not end the poll', 'error');
         }
+    }
+
+    async function deletePoll(poll, button) {
+        const votes = poll.voters === 1 ? '1 voter\'s answer' : `${poll.voters} voters' answers`;
+        const ok = await askConfirm({
+            title: 'Delete this poll?',
+            body: `"${poll.title}" and its results will be removed for good, ` +
+                  `including ${votes}. Players will no longer see it.\n\n` +
+                  'To stop a poll but keep its results, end it instead. This cannot be undone.',
+            confirmLabel: 'Delete poll',
+            danger: true
+        });
+        if (!ok) return;
+
+        button.disabled = true;
+        try {
+            const response = await fetch(`/api/admin/polls/${poll.id}`, {
+                method: 'DELETE',
+                // Required by the server for this one: it destroys results.
+                headers: { 'X-RD-Panel': '1' },
+                credentials: 'include'
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+
+            pollAlert('Poll deleted.');
+        } catch (err) {
+            button.disabled = false;
+            pollAlert(err.message || 'Could not delete the poll', 'error');
+        }
+
+        // Either way: on success the card is gone, and a 404 means someone
+        // else already deleted it, which a redraw shows.
+        loadAllPolls();
     }
 
      function pollExtendControl(poll) {
