@@ -521,6 +521,16 @@ static SCHEMA_READY: OnceCell<bool> = OnceCell::const_new();
 /// two, so the cost is negligible.
 static DB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Serializes the tests that end a season.
+///
+/// `season::end` allows one job per process, held in a single static slot, and
+/// every test here shares that process. Two tests starting a job at once means
+/// the second is refused ("A season is already being ended"), and
+/// `/end/status` may report the other test's job. Separate from
+/// `DB_TEST_LOCK` because one of these tests uses no database and so never
+/// takes that lock. Where a test holds both, it takes `DB_TEST_LOCK` first.
+static SEASON_JOB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Prepare the schema once, then hand this test its **own** pool.
 ///
 /// The pool deliberately is not shared between tests. `#[actix_web::test]`
@@ -2384,6 +2394,7 @@ async fn ending_a_season_publishes_the_zip_and_record() {
         return;
     };
     let _serialized = DB_TEST_LOCK.lock().await;
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
 
     let clean = |pool: MySqlPool| async move {
         sqlx::query(r"DELETE FROM users WHERE username LIKE 'seasontest\_%'").execute(&pool).await.unwrap();
@@ -2558,6 +2569,7 @@ fn fake_sidecar(control: std::path::PathBuf) -> (tokio::task::JoinHandle<()>, st
 /// no database.
 #[actix_web::test]
 async fn the_end_season_job_runs_without_a_database() {
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
     let base = std::env::temp_dir().join(format!("apird-season-job-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     for dir in ["server/world/region", "server/world/playerdata", "server/world_the_end", "server/eventhub/region", "server/testing", "server/mods", "server/plugins/ServerSideUtils", "content", "control"] {
