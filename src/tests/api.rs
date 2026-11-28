@@ -1476,6 +1476,304 @@ async fn an_exclusion_hides_one_poll_not_every_poll() {
     clean(pool).await;
 }
 
+/// A form end to end: several questions including capped dates, answered,
+/// changed, refused when it breaks a rule, tallied per question, and deleted
+/// without leaving rows behind in either answer table.
+///
+/// The SQL is the risk here and none of it runs in the unit tests: the union
+/// of the two answer tables behind every respondent count, the per-question
+/// denominators, and the ballot replacement spanning both tables.
+#[actix_web::test]
+async fn a_form_with_dates_can_be_answered_changed_and_deleted() {
+    let Some(pool) = shared_pool().await else {
+        eprintln!(
+            "skipping a_form_with_dates_can_be_answered_changed_and_deleted: TEST_DATABASE_URL not set"
+        );
+        return;
+    };
+
+    let _serialized = DB_TEST_LOCK.lock().await;
+
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query("DELETE FROM polls WHERE created_by = 'formtest_admin'")
+            .execute(&pool)
+            .await
+            .expect("clear test forms");
+        sqlx::query(r"DELETE FROM users WHERE username LIKE 'formtest\_%'")
+            .execute(&pool)
+            .await
+            .expect("clear test accounts");
+    };
+    clean(pool.clone()).await;
+
+    for (id, username, is_admin) in [
+        ("formtest-admin-id", "formtest_admin", true),
+        ("formtest-ann-id", "formtest_ann", false),
+        ("formtest-bob-id", "formtest_bob", false),
+    ] {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, is_member, is_og)
+             VALUES (?, ?, 'x', 1, 0)",
+        )
+        .bind(id)
+        .bind(username)
+        .execute(&pool)
+        .await
+        .expect("create test account");
+        if is_admin {
+            grant_role(&pool, id, "admin").await;
+        }
+    }
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(test_state(pool.clone())))
+            .configure(configure_api),
+    )
+    .await;
+
+    let admin = session_cookie("formtest_admin", "formtest-admin-id");
+    let ann = session_cookie("formtest_ann", "formtest-ann-id");
+    let bob = session_cookie("formtest_bob", "formtest-bob-id");
+
+    // ------------------------------------------------------------- open one
+    let req = test::TestRequest::post()
+        .uri("/api/admin/polls")
+        .cookie(admin.clone())
+        .set_json(serde_json::json!({
+            "kind": "form",
+            "title": "Season 9 launch",
+            "duration": "7d",
+            "audiences": ["members"],
+            "questions": [
+                { "kind": "choice", "prompt": "Modpack?", "options": ["Heavy", "Light"] },
+                { "kind": "date", "prompt": "Launch day?",
+                  "minDate": "2026-12-01", "maxDate": "2026-12-31" },
+                { "kind": "date", "prompt": "Which days can you make?", "required": false,
+                  "allowMultiple": true, "minDate": "2026-12-01", "maxDate": "2026-12-31" },
+            ],
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    let status = resp.status();
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(status, StatusCode::CREATED, "creating a form failed: {body}");
+
+    let form_id = body["id"].as_i64().expect("new form id");
+    let form = &body["poll"];
+    assert_eq!(form["kind"], "form");
+    assert_eq!(form["options"], serde_json::json!([]), "a form's options live on its questions");
+    let questions = form["questions"].as_array().expect("questions").clone();
+    assert_eq!(questions.len(), 3);
+    assert_eq!(questions[1]["minDate"], "2026-12-01");
+    assert_eq!(questions[1]["maxDate"], "2026-12-31");
+    assert_eq!(questions[2]["required"], false);
+
+    let modpack = questions[0]["id"].as_i64().unwrap();
+    let heavy = questions[0]["options"][0]["id"].as_i64().unwrap();
+    let light = questions[0]["options"][1]["id"].as_i64().unwrap();
+    let launch = questions[1]["id"].as_i64().unwrap();
+    let days = questions[2]["id"].as_i64().unwrap();
+
+    // A date question with no caps is refused.
+    let req = test::TestRequest::post()
+        .uri("/api/admin/polls")
+        .cookie(admin.clone())
+        .set_json(serde_json::json!({
+            "kind": "form", "title": "Doomed", "duration": "1d", "audiences": ["members"],
+            "questions": [{ "kind": "date", "prompt": "When?" }],
+        }))
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, req).await.status(),
+        StatusCode::BAD_REQUEST,
+        "a date question must carry its caps"
+    );
+
+    // ---------------------------------------------------------------- answer
+    let answer = |cookie: actix_web::cookie::Cookie<'static>, answers: serde_json::Value| {
+        test::TestRequest::post()
+            .uri(&format!("/api/polls/{form_id}/vote"))
+            .cookie(cookie)
+            .set_json(serde_json::json!({ "answers": answers }))
+            .to_request()
+    };
+
+    // Missing the required date question.
+    let resp = test::call_service(
+        &app,
+        answer(ann.clone(), serde_json::json!([{ "questionId": modpack, "optionIds": [heavy] }])),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "a required question was skipped");
+
+    // A date past the cap.
+    let resp = test::call_service(
+        &app,
+        answer(
+            ann.clone(),
+            serde_json::json!([
+                { "questionId": modpack, "optionIds": [heavy] },
+                { "questionId": launch, "dates": ["2027-01-02"] },
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "a date outside the window");
+
+    // A poll-shaped ballot sent to a form.
+    let req = test::TestRequest::post()
+        .uri(&format!("/api/polls/{form_id}/vote"))
+        .cookie(ann.clone())
+        .set_json(serde_json::json!({ "optionIds": [heavy] }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), StatusCode::BAD_REQUEST);
+
+    // Nothing above may have been stored.
+    let (stored,): (i64,) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM poll_votes WHERE poll_id = ?)
+              + (SELECT COUNT(*) FROM poll_date_answers WHERE poll_id = ?)",
+    )
+    .bind(form_id)
+    .bind(form_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count answers");
+    assert_eq!(stored, 0, "a refused ballot must leave nothing behind");
+
+    let resp = test::call_service(
+        &app,
+        answer(
+            ann.clone(),
+            serde_json::json!([
+                { "questionId": modpack, "optionIds": [heavy] },
+                { "questionId": launch, "dates": ["2026-12-05"] },
+                { "questionId": days, "dates": ["2026-12-05", "2026-12-06"] },
+            ]),
+        ),
+    )
+    .await;
+    let status = resp.status();
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "answering the form failed: {body}");
+    assert_eq!(body["voters"], 1);
+    assert_eq!(body["responded"], true);
+    assert_eq!(body["questions"][1]["selectedDates"], serde_json::json!(["2026-12-05"]));
+    assert_eq!(
+        body["questions"][2]["selectedDates"],
+        serde_json::json!(["2026-12-05", "2026-12-06"])
+    );
+
+    // Bob answers the required questions only.
+    let resp = test::call_service(
+        &app,
+        answer(
+            bob.clone(),
+            serde_json::json!([
+                { "questionId": modpack, "optionIds": [light] },
+                { "questionId": launch, "dates": ["2026-12-05"] },
+            ]),
+        ),
+    )
+    .await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["voters"], 2, "two respondents: {body}");
+
+    let q = &body["questions"];
+    assert_eq!(q[0]["answered"], 2);
+    assert_eq!(q[0]["options"][0]["percent"], 50.0);
+    assert_eq!(q[1]["dates"], serde_json::json!([
+        { "date": "2026-12-05", "votes": 2, "percent": 100.0, "leading": true },
+    ]));
+    // Only Ann answered the optional question, so its percentages are of one
+    // person -- not of the form's two respondents.
+    assert_eq!(q[2]["answered"], 1);
+    assert_eq!(q[2]["dates"][0]["percent"], 100.0);
+    assert_eq!(q[2]["dates"].as_array().unwrap().len(), 2, "both of Ann's days, earliest first");
+    assert_eq!(q[2]["dates"][0]["date"], "2026-12-05");
+
+    // The guarantee every poll keeps: no response names a respondent.
+    let rendered = body.to_string();
+    for trace in ["formtest-ann-id", "formtest_ann", "formtest-bob-id"] {
+        assert!(!rendered.contains(trace), "a form response disclosed ({trace}): {rendered}");
+    }
+
+    // ----------------------------------------------------------- change it
+    //
+    // Ann drops the optional question and moves her launch day. Both tables
+    // must be replaced, not added to.
+    let resp = test::call_service(
+        &app,
+        answer(
+            ann.clone(),
+            serde_json::json!([
+                { "questionId": modpack, "optionIds": [light] },
+                { "questionId": launch, "dates": ["2026-12-12"] },
+            ]),
+        ),
+    )
+    .await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["voters"], 2, "changing answers must not add a respondent");
+    assert_eq!(body["questions"][0]["options"][1]["votes"], 2);
+    assert_eq!(body["questions"][1]["dates"].as_array().unwrap().len(), 2);
+    assert_eq!(body["questions"][2]["answered"], 0, "the skipped question was released");
+    assert_eq!(body["questions"][2]["dates"], serde_json::json!([]));
+    assert_eq!(body["questions"][2]["selectedDates"], serde_json::json!([]));
+
+    // ---------------------------------------------------- access and listing
+    let req = test::TestRequest::get()
+        .uri(&format!("/api/polls/{form_id}/access"))
+        .cookie(bob.clone())
+        .to_request();
+    let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+    assert_eq!(body["kind"], "form");
+    assert_eq!(body["hasVoted"], true);
+
+    let req = test::TestRequest::get()
+        .uri("/api/admin/polls?status=live")
+        .cookie(admin.clone())
+        .to_request();
+    let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+    let listed = body["polls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == form_id)
+        .unwrap_or_else(|| panic!("the form should be live: {body}"));
+    assert_eq!(listed["selected"], serde_json::json!([]), "the admin listing has no viewer");
+    assert_eq!(listed["questions"][1]["selectedDates"], serde_json::json!([]));
+    assert_eq!(listed["voters"], 2);
+
+    // ------------------------------------------------------------ delete it
+    let req = test::TestRequest::delete()
+        .uri(&format!("/api/admin/polls/{form_id}"))
+        .cookie(admin.clone())
+        .insert_header(("X-RD-Panel", "1"))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), StatusCode::OK);
+
+    for table in [
+        "polls",
+        "poll_questions",
+        "poll_options",
+        "poll_audience",
+        "poll_votes",
+        "poll_date_answers",
+    ] {
+        let column = if table == "polls" { "id" } else { "poll_id" };
+        let (left,): (i64,) =
+            sqlx::query_as(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?"))
+                .bind(form_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count leftovers");
+        assert_eq!(left, 0, "a deleted form left rows behind in {table}");
+    }
+
+    clean(pool).await;
+}
+
 /// Roles end to end: permissions take effect and lapse on the very next
 /// request, and nobody can use `roles.manage` to climb above their own access.
 #[actix_web::test]

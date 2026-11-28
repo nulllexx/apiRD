@@ -10,6 +10,12 @@
 //!   * `/api/polls` — what the player-facing frontend calls: which polls I may
 //!     answer, what one says, whether I may vote on it, and casting a vote.
 //!
+//! **Two kinds.** A *poll* asks one question, its options on the poll itself.
+//! A *form* asks several, each either a choice (options, like a poll) or a
+//! date picked inside a window the admin set. Audiences, exclusions, closing
+//! times, ending, extending and deleting all key on `polls.id` and treat both
+//! kinds alike; only creating, voting and the response shape differ.
+//!
 //! **On anonymity.** A vote is a row in `poll_votes` carrying the voter's id,
 //! because a vote that can be changed has to be findable to be replaced. That
 //! id is read in exactly two places: to tell you what *you* picked, and to
@@ -21,7 +27,7 @@
 //! make a cast vote final.
 
 use actix_web::{web, HttpRequest, HttpResponse};
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -29,7 +35,10 @@ use crate::error::AppError;
 use crate::access::perm;
 use crate::middleware::permission::Require;
 use crate::middleware::auth::AuthUser;
-use crate::polls::{self, Audience, Duration, Flags, MAX_OPTIONS, MIN_OPTIONS};
+use crate::polls::{
+    self, Audience, DateCap, Duration, Flags, Kind, QuestionKind, MAX_DATE_PICKS, MAX_OPTIONS,
+    MAX_QUESTIONS, MIN_OPTIONS, MIN_QUESTIONS,
+};
 use crate::routes::console::require_panel_header;
 use crate::AppState;
 
@@ -84,9 +93,53 @@ struct OptionOut {
     leading: bool,
 }
 
+/// How many people picked one date on a date question.
+#[derive(Debug, Serialize)]
+struct DateOut {
+    /// `YYYY-MM-DD`, with no time zone: the same day for every reader.
+    date: String,
+    votes: i64,
+    percent: f64,
+    /// Same rule as [`OptionOut::leading`].
+    leading: bool,
+}
+
+/// One question on a form, with its results.
+#[derive(Debug, Serialize)]
+struct QuestionOut {
+    id: i64,
+    kind: String,
+    prompt: String,
+    required: bool,
+    #[serde(rename = "allowMultiple")]
+    allow_multiple: bool,
+    /// The date window, on a date question only.
+    #[serde(rename = "minDate")]
+    min_date: Option<String>,
+    #[serde(rename = "maxDate")]
+    max_date: Option<String>,
+    /// Distinct accounts that answered *this* question -- the denominator for
+    /// its percentages. Not the form's respondent count: an optional question
+    /// some people skipped would otherwise read as unpopular rather than
+    /// unanswered.
+    answered: i64,
+    /// A choice question's options, in the order written. Empty on a date one.
+    options: Vec<OptionOut>,
+    /// A date question's tallies: every date somebody picked, earliest first.
+    /// Dates nobody picked are left out rather than listed at zero, since a
+    /// year-long window would otherwise be 366 empty bars.
+    dates: Vec<DateOut>,
+    /// The calling user's own answer, as on [`PollOut::selected`].
+    selected: Vec<i64>,
+    #[serde(rename = "selectedDates")]
+    selected_dates: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct PollOut {
     id: i64,
+    /// `poll` or `form`.
+    kind: String,
     title: String,
     description: Option<String>,
     duration: String,
@@ -118,10 +171,18 @@ struct PollOut {
     voters: i64,
     #[serde(rename = "totalVotes")]
     total_votes: i64,
+    /// A poll's options. Empty on a form, whose options live on its questions.
     options: Vec<OptionOut>,
+    /// A form's questions. Empty on a poll.
+    questions: Vec<QuestionOut>,
     /// The *calling* user's own current answer. Empty for admin listings,
-    /// which have no single viewer whose ballot it would be.
+    /// which have no single viewer whose ballot it would be. On a form, every
+    /// option they picked across all questions; each question has its own.
     selected: Vec<i64>,
+    /// Whether the calling user has answered at all. The way to ask this of a
+    /// form, where `selected` stays empty for someone who answered only date
+    /// questions.
+    responded: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -135,10 +196,37 @@ struct PollRow {
     description: Option<String>,
     duration: String,
     allow_multiple: bool,
+    kind: String,
     created_at: NaiveDateTime,
     created_by: String,
     closes_at: Option<NaiveDateTime>,
     ended_at: Option<NaiveDateTime>,
+}
+
+impl PollRow {
+    fn is_form(&self) -> bool {
+        Kind::parse(&self.kind) == Some(Kind::Form)
+    }
+}
+
+/// Binds each id in turn, for a query whose `IN (...)` was built by
+/// [`placeholders`]. Called once per `IN` list, so a query naming the batch
+/// twice binds it twice.
+fn bind_ids<'q, O>(
+    mut q: sqlx::query::QueryAs<'q, sqlx::MySql, O, sqlx::mysql::MySqlArguments>,
+    ids: &'q [i64],
+) -> sqlx::query::QueryAs<'q, sqlx::MySql, O, sqlx::mysql::MySqlArguments> {
+    for id in ids {
+        q = q.bind(id);
+    }
+    q
+}
+
+/// Marks the leaders among some tallies: whichever have the most votes,
+/// provided that is more than none.
+fn mark_leaders(votes: &[i64]) -> Vec<bool> {
+    let best = votes.iter().copied().max().unwrap_or(0);
+    votes.iter().map(|v| best > 0 && *v == best).collect()
 }
 
 /// Turns poll rows into their JSON shape, gathering options, tallies,
@@ -146,7 +234,7 @@ struct PollRow {
 ///
 /// Six queries regardless of how many polls are on the page — a per-poll loop
 /// here would be eleven round trips for a full page of ten and would grow with
-/// it.
+/// it. A page holding a form adds four more, again for the whole batch.
 ///
 /// `viewer` is the calling user's id when there is one, used only to fill in
 /// their own `selected` answers.
@@ -162,52 +250,52 @@ async fn poll_response(
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let marks = placeholders(ids.len());
 
-    // Options, in the order the admin wrote them.
+    // Options, in the order the admin wrote them. `question_id` is NULL on a
+    // poll's own options and names the question on a form's.
     let sql = format!(
-        "SELECT poll_id, id, label FROM poll_options
+        "SELECT poll_id, id, question_id, label FROM poll_options
          WHERE poll_id IN ({marks}) ORDER BY poll_id, position, id"
     );
-    let mut q = sqlx::query_as::<_, (i64, i64, String)>(&sql);
-    for id in &ids {
-        q = q.bind(id);
-    }
-    let option_rows = q.fetch_all(pool).await?;
+    let option_rows =
+        bind_ids(sqlx::query_as::<_, (i64, i64, Option<i64>, String)>(&sql), &ids)
+            .fetch_all(pool)
+            .await?;
 
-    // Per-option tallies.
+    // Per-option tallies. Option ids are unique across every poll, so this one
+    // query serves a form's choice questions too.
     let sql = format!(
         "SELECT poll_id, option_id, COUNT(*) FROM poll_votes
          WHERE poll_id IN ({marks}) GROUP BY poll_id, option_id"
     );
-    let mut q = sqlx::query_as::<_, (i64, i64, i64)>(&sql);
-    for id in &ids {
-        q = q.bind(id);
-    }
-    let tally_rows = q.fetch_all(pool).await?;
-    let tallies: HashMap<(i64, i64), i64> = tally_rows
-        .into_iter()
-        .map(|(poll, option, n)| ((poll, option), n))
-        .collect();
+    let tallies: HashMap<(i64, i64), i64> =
+        bind_ids(sqlx::query_as::<_, (i64, i64, i64)>(&sql), &ids)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|(poll, option, n)| ((poll, option), n))
+            .collect();
 
-    // Distinct voters, which is the denominator for every percentage.
+    // Distinct voters, which is the denominator for every percentage on a
+    // poll. Counted across both answer tables, because someone who answered
+    // only a form's date questions has still responded.
     let sql = format!(
-        "SELECT poll_id, COUNT(DISTINCT user_id) FROM poll_votes
-         WHERE poll_id IN ({marks}) GROUP BY poll_id"
+        "SELECT poll_id, COUNT(DISTINCT user_id) FROM (
+             SELECT poll_id, user_id FROM poll_votes WHERE poll_id IN ({marks})
+             UNION ALL
+             SELECT poll_id, user_id FROM poll_date_answers WHERE poll_id IN ({marks})
+         ) answers GROUP BY poll_id"
     );
-    let mut q = sqlx::query_as::<_, (i64, i64)>(&sql);
-    for id in &ids {
-        q = q.bind(id);
-    }
-    let voters: HashMap<i64, i64> = q.fetch_all(pool).await?.into_iter().collect();
+    let q = bind_ids(sqlx::query_as::<_, (i64, i64)>(&sql), &ids);
+    let voters: HashMap<i64, i64> = bind_ids(q, &ids).fetch_all(pool).await?.into_iter().collect();
 
     // Audiences.
     let sql =
         format!("SELECT poll_id, audience FROM poll_audience WHERE poll_id IN ({marks})");
-    let mut q = sqlx::query_as::<_, (i64, String)>(&sql);
-    for id in &ids {
-        q = q.bind(id);
-    }
     let mut audiences: HashMap<i64, Vec<String>> = HashMap::new();
-    for (poll, audience) in q.fetch_all(pool).await? {
+    for (poll, audience) in bind_ids(sqlx::query_as::<_, (i64, String)>(&sql), &ids)
+        .fetch_all(pool)
+        .await?
+    {
         audiences.entry(poll).or_default().push(audience);
     }
 
@@ -218,11 +306,11 @@ async fn poll_response(
         "SELECT poll_id, COUNT(*) FROM poll_exclusions
          WHERE poll_id IN ({marks}) GROUP BY poll_id"
     );
-    let mut q = sqlx::query_as::<_, (i64, i64)>(&sql);
-    for id in &ids {
-        q = q.bind(id);
-    }
-    let excluded: HashMap<i64, i64> = q.fetch_all(pool).await?.into_iter().collect();
+    let excluded: HashMap<i64, i64> = bind_ids(sqlx::query_as::<_, (i64, i64)>(&sql), &ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
 
     // The viewer's own answers.
     let mut selected: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -231,26 +319,26 @@ async fn poll_response(
             "SELECT poll_id, option_id FROM poll_votes
              WHERE poll_id IN ({marks}) AND user_id = ?"
         );
-        let mut q = sqlx::query_as::<_, (i64, i64)>(&sql);
-        for id in &ids {
-            q = q.bind(id);
-        }
-        q = q.bind(user_id);
+        let q = bind_ids(sqlx::query_as::<_, (i64, i64)>(&sql), &ids).bind(user_id);
         for (poll, option) in q.fetch_all(pool).await? {
             selected.entry(poll).or_default().push(option);
         }
     }
+
+    let forms = FormData::load(pool, &rows, &ids, &marks, viewer).await?;
 
     let at = now();
     let mut out = Vec::with_capacity(rows.len());
 
     for row in rows {
         let voters_here = voters.get(&row.id).copied().unwrap_or(0);
+        let is_form = row.is_form();
 
+        // A poll's own options -- those with no question. A form has none.
         let mut options: Vec<OptionOut> = option_rows
             .iter()
-            .filter(|(poll, _, _)| *poll == row.id)
-            .map(|(_, option_id, label)| {
+            .filter(|(poll, _, question, _)| *poll == row.id && question.is_none())
+            .map(|(_, option_id, _, label)| {
                 let votes = tallies.get(&(row.id, *option_id)).copied().unwrap_or(0);
                 OptionOut {
                     id: *option_id,
@@ -262,14 +350,29 @@ async fn poll_response(
             })
             .collect();
 
-        let best = options.iter().map(|o| o.votes).max().unwrap_or(0);
-        if best > 0 {
-            for option in options.iter_mut() {
-                option.leading = option.votes == best;
-            }
+        let leaders = mark_leaders(&options.iter().map(|o| o.votes).collect::<Vec<_>>());
+        for (option, leading) in options.iter_mut().zip(leaders) {
+            option.leading = leading;
         }
 
-        let total_votes = options.iter().map(|o| o.votes).sum();
+        let my_options = selected.remove(&row.id).unwrap_or_default();
+
+        let questions = if is_form {
+            forms.questions_for(row.id, &option_rows, &tallies, &my_options)
+        } else {
+            Vec::new()
+        };
+
+        let total_votes = options.iter().map(|o| o.votes).sum::<i64>()
+            + questions
+                .iter()
+                .map(|q| {
+                    q.options.iter().map(|o| o.votes).sum::<i64>()
+                        + q.dates.iter().map(|d| d.votes).sum::<i64>()
+                })
+                .sum::<i64>();
+
+        let responded = !my_options.is_empty() || questions.iter().any(|q| !q.selected_dates.is_empty());
 
         let mut audience_codes = audiences.remove(&row.id).unwrap_or_default();
         audience_codes.sort();
@@ -296,6 +399,7 @@ async fn poll_response(
 
         out.push(PollOut {
             id: row.id,
+            kind: if is_form { Kind::Form } else { Kind::Poll }.as_str().to_string(),
             title: row.title,
             description: row.description,
             duration_label: duration
@@ -316,14 +420,222 @@ async fn poll_response(
             voters: voters_here,
             total_votes,
             options,
-            selected: selected.remove(&row.id).unwrap_or_default(),
+            questions,
+            selected: my_options,
+            responded,
         });
     }
 
     Ok(out)
 }
 
-const POLL_COLUMNS: &str = "id, title, description, duration, allow_multiple,
+/// One stored form question, as `poll_response` and voting both read it.
+#[derive(Debug, Clone)]
+struct QuestionRow {
+    poll_id: i64,
+    id: i64,
+    kind: Option<QuestionKind>,
+    prompt: String,
+    required: bool,
+    allow_multiple: bool,
+    min_date: Option<NaiveDate>,
+    max_date: Option<NaiveDate>,
+}
+
+impl QuestionRow {
+    fn cap(&self) -> Option<DateCap> {
+        match (self.min_date, self.max_date) {
+            (Some(earliest), Some(latest)) => DateCap::new(earliest, latest).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// Loads the questions of every form in `ids`, in the order written.
+async fn load_questions(
+    pool: &sqlx::MySqlPool,
+    ids: &[i64],
+    marks: &str,
+) -> Result<Vec<QuestionRow>, AppError> {
+    let sql = format!(
+        "SELECT poll_id, id, kind, prompt, is_required, allow_multiple, min_date, max_date
+         FROM poll_questions WHERE poll_id IN ({marks}) ORDER BY poll_id, position, id"
+    );
+    type Row = (i64, i64, String, String, bool, bool, Option<NaiveDate>, Option<NaiveDate>);
+    let rows = bind_ids(sqlx::query_as::<_, Row>(&sql), ids)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(poll_id, id, kind, prompt, required, allow_multiple, min_date, max_date)| QuestionRow {
+                poll_id,
+                id,
+                kind: QuestionKind::parse(&kind),
+                prompt,
+                required,
+                allow_multiple,
+                min_date,
+                max_date,
+            },
+        )
+        .collect())
+}
+
+/// What a page holding forms needs beyond what a poll does: the questions,
+/// how many answered each, the date tallies, and the viewer's own dates.
+///
+/// Empty, and costing no queries at all, when no row on the page is a form.
+#[derive(Default)]
+struct FormData {
+    questions: Vec<QuestionRow>,
+    answered: HashMap<i64, i64>,
+    date_tallies: HashMap<i64, Vec<(NaiveDate, i64)>>,
+    my_dates: HashMap<i64, Vec<NaiveDate>>,
+}
+
+impl FormData {
+    async fn load(
+        pool: &sqlx::MySqlPool,
+        rows: &[PollRow],
+        ids: &[i64],
+        marks: &str,
+        viewer: Option<&str>,
+    ) -> Result<Self, AppError> {
+        if !rows.iter().any(PollRow::is_form) {
+            return Ok(Self::default());
+        }
+
+        let questions = load_questions(pool, ids, marks).await?;
+
+        // Distinct answerers per question, across both kinds of answer.
+        let sql = format!(
+            "SELECT question_id, COUNT(DISTINCT user_id) FROM (
+                 SELECT o.question_id, v.user_id FROM poll_votes v
+                 JOIN poll_options o ON o.id = v.option_id
+                 WHERE v.poll_id IN ({marks}) AND o.question_id IS NOT NULL
+                 UNION ALL
+                 SELECT question_id, user_id FROM poll_date_answers WHERE poll_id IN ({marks})
+             ) answers GROUP BY question_id"
+        );
+        let q = bind_ids(sqlx::query_as::<_, (i64, i64)>(&sql), ids);
+        let answered: HashMap<i64, i64> =
+            bind_ids(q, ids).fetch_all(pool).await?.into_iter().collect();
+
+        // Date tallies, earliest first so the bars read as a calendar.
+        let sql = format!(
+            "SELECT question_id, answer_date, COUNT(*) FROM poll_date_answers
+             WHERE poll_id IN ({marks})
+             GROUP BY question_id, answer_date ORDER BY question_id, answer_date"
+        );
+        let mut date_tallies: HashMap<i64, Vec<(NaiveDate, i64)>> = HashMap::new();
+        for (question, date, n) in bind_ids(sqlx::query_as::<_, (i64, NaiveDate, i64)>(&sql), ids)
+            .fetch_all(pool)
+            .await?
+        {
+            date_tallies.entry(question).or_default().push((date, n));
+        }
+
+        let mut my_dates: HashMap<i64, Vec<NaiveDate>> = HashMap::new();
+        if let Some(user_id) = viewer {
+            let sql = format!(
+                "SELECT question_id, answer_date FROM poll_date_answers
+                 WHERE poll_id IN ({marks}) AND user_id = ? ORDER BY answer_date"
+            );
+            let q = bind_ids(sqlx::query_as::<_, (i64, NaiveDate)>(&sql), ids).bind(user_id);
+            for (question, date) in q.fetch_all(pool).await? {
+                my_dates.entry(question).or_default().push(date);
+            }
+        }
+
+        Ok(Self {
+            questions,
+            answered,
+            date_tallies,
+            my_dates,
+        })
+    }
+
+    /// One form's questions with their results.
+    fn questions_for(
+        &self,
+        poll_id: i64,
+        option_rows: &[(i64, i64, Option<i64>, String)],
+        tallies: &HashMap<(i64, i64), i64>,
+        my_options: &[i64],
+    ) -> Vec<QuestionOut> {
+        self.questions
+            .iter()
+            .filter(|q| q.poll_id == poll_id)
+            .map(|q| {
+                let answered = self.answered.get(&q.id).copied().unwrap_or(0);
+
+                let mut options: Vec<OptionOut> = option_rows
+                    .iter()
+                    .filter(|(_, _, question, _)| *question == Some(q.id))
+                    .map(|(_, option_id, _, label)| {
+                        let votes = tallies.get(&(poll_id, *option_id)).copied().unwrap_or(0);
+                        OptionOut {
+                            id: *option_id,
+                            label: label.clone(),
+                            votes,
+                            percent: polls::percent(votes, answered),
+                            leading: false,
+                        }
+                    })
+                    .collect();
+                let leaders = mark_leaders(&options.iter().map(|o| o.votes).collect::<Vec<_>>());
+                for (option, leading) in options.iter_mut().zip(leaders) {
+                    option.leading = leading;
+                }
+
+                let picked = self.date_tallies.get(&q.id).cloned().unwrap_or_default();
+                let leaders = mark_leaders(&picked.iter().map(|(_, n)| *n).collect::<Vec<_>>());
+                let dates = picked
+                    .into_iter()
+                    .zip(leaders)
+                    .map(|((date, votes), leading)| DateOut {
+                        date: polls::format_date(date),
+                        votes,
+                        percent: polls::percent(votes, answered),
+                        leading,
+                    })
+                    .collect();
+
+                let selected = options
+                    .iter()
+                    .map(|o| o.id)
+                    .filter(|id| my_options.contains(id))
+                    .collect();
+
+                QuestionOut {
+                    id: q.id,
+                    kind: q
+                        .kind
+                        .map(|k| k.as_str().to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    prompt: q.prompt.clone(),
+                    required: q.required,
+                    allow_multiple: q.allow_multiple,
+                    min_date: q.min_date.map(polls::format_date),
+                    max_date: q.max_date.map(polls::format_date),
+                    answered,
+                    options,
+                    dates,
+                    selected,
+                    selected_dates: self
+                        .my_dates
+                        .get(&q.id)
+                        .map(|ds| ds.iter().copied().map(polls::format_date).collect())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+}
+
+const POLL_COLUMNS: &str = "id, title, description, duration, allow_multiple, kind,
      created_at, created_by, closes_at, ended_at";
 
 async fn load_one(pool: &sqlx::MySqlPool, id: i64) -> Result<PollRow, AppError> {
@@ -480,28 +792,161 @@ fn audiences_for(flags: Flags) -> Vec<&'static str> {
 // Creating a poll
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CreatePollBody {
+    /// `poll` or `form`. Absent means `poll`, so every client written before
+    /// forms existed keeps working unchanged.
+    kind: Option<String>,
     title: Option<String>,
     description: Option<String>,
     duration: Option<String>,
     #[serde(rename = "allowMultiple", default)]
     allow_multiple: bool,
     options: Option<Vec<String>>,
+    /// A form's questions. Refused on a poll.
+    questions: Option<Vec<QuestionBody>>,
     audiences: Option<Vec<String>>,
     #[serde(default)]
     exclusions: Vec<String>,
 }
 
+/// One question as the panel sends it.
+#[derive(Debug, Default, Deserialize)]
+pub struct QuestionBody {
+    /// `choice` or `date`.
+    kind: Option<String>,
+    prompt: Option<String>,
+    /// Absent means required: a question is on the form because the admin
+    /// wants it answered, and an optional one is the case to ask for.
+    required: Option<bool>,
+    #[serde(rename = "allowMultiple", default)]
+    allow_multiple: bool,
+    /// A choice question's options.
+    options: Option<Vec<String>>,
+    /// A date question's window, both `YYYY-MM-DD` and both required.
+    #[serde(rename = "minDate")]
+    min_date: Option<String>,
+    #[serde(rename = "maxDate")]
+    max_date: Option<String>,
+}
+
 /// A create request that has been checked over.
 #[derive(Debug, PartialEq, Eq)]
 struct NewPoll {
+    kind: Kind,
     title: String,
     description: Option<String>,
     duration: Duration,
     allow_multiple: bool,
+    /// A poll's options. Empty on a form.
     options: Vec<String>,
+    /// A form's questions. Empty on a poll.
+    questions: Vec<NewQuestion>,
     audiences: Vec<Audience>,
+}
+
+/// A form question that has been checked over.
+#[derive(Debug, PartialEq, Eq)]
+struct NewQuestion {
+    kind: QuestionKind,
+    prompt: String,
+    required: bool,
+    allow_multiple: bool,
+    /// A choice question's options. Empty on a date question.
+    options: Vec<String>,
+    /// A date question's window. `None` on a choice question.
+    cap: Option<DateCap>,
+}
+
+/// Checks a list of option labels, for a poll or for one choice question.
+///
+/// `what` names the thing that needs them in the count message, so a form's
+/// question does not get told that "a poll" needs two options.
+fn validate_options(raw: &[String], what: &str) -> Result<Vec<String>, String> {
+    let mut options: Vec<String> = Vec::with_capacity(raw.len());
+    for option in raw {
+        let label = option.trim();
+        // Not skipped: a blank row means the admin left one half-filled, and
+        // dropping it silently would publish a poll that asks something other
+        // than what they were looking at.
+        if label.is_empty() {
+            return Err("Options cannot be blank".to_string());
+        }
+        if label.chars().count() > MAX_LABEL {
+            return Err(format!("Options must be {MAX_LABEL} characters or fewer"));
+        }
+        // Two identical options split the same answer across two bars, and
+        // nobody can read the result.
+        if options
+            .iter()
+            .any(|seen: &String| seen.to_lowercase() == label.to_lowercase())
+        {
+            return Err(format!("Duplicate option: {label}"));
+        }
+        options.push(label.to_string());
+    }
+
+    if options.len() < MIN_OPTIONS {
+        return Err(format!("{what} needs at least {MIN_OPTIONS} options"));
+    }
+    if options.len() > MAX_OPTIONS {
+        return Err(format!("{what} can have at most {MAX_OPTIONS} options"));
+    }
+    Ok(options)
+}
+
+/// Checks one form question. Errors are bare; the caller says which question.
+fn validate_question(body: &QuestionBody) -> Result<NewQuestion, String> {
+    let prompt = body.prompt.as_deref().unwrap_or("").trim().to_string();
+    if prompt.is_empty() {
+        return Err("a question is required".to_string());
+    }
+    if prompt.chars().count() > MAX_TITLE {
+        return Err(format!("questions must be {MAX_TITLE} characters or fewer"));
+    }
+
+    let kind = match body.kind.as_deref().map(str::trim) {
+        None | Some("") => return Err("choose what sort of answer it takes".to_string()),
+        Some(raw) => QuestionKind::parse(raw)
+            .ok_or_else(|| format!("kind must be one of: {}", QuestionKind::allowed()))?,
+    };
+
+    let raw_options = body.options.as_deref().unwrap_or_default();
+    let has_dates = body.min_date.is_some() || body.max_date.is_some();
+
+    let (options, cap) = match kind {
+        QuestionKind::Choice => {
+            // Refused rather than ignored: a choice question carrying a date
+            // window means the panel built something other than what the
+            // admin was shown.
+            if has_dates {
+                return Err("a choice question has no date range".to_string());
+            }
+            (validate_options(raw_options, "A choice question")?, None)
+        }
+        QuestionKind::Date => {
+            if !raw_options.is_empty() {
+                return Err("a date question has no options".to_string());
+            }
+            let read = |raw: Option<&str>, which: &str| match raw.map(str::trim) {
+                None | Some("") => Err(format!("a date question needs its {which} date")),
+                Some(text) => polls::parse_date(text)
+                    .ok_or_else(|| format!("the {which} date must be written YYYY-MM-DD")),
+            };
+            let earliest = read(body.min_date.as_deref(), "earliest")?;
+            let latest = read(body.max_date.as_deref(), "latest")?;
+            (Vec::new(), Some(DateCap::new(earliest, latest)?))
+        }
+    };
+
+    Ok(NewQuestion {
+        kind,
+        prompt,
+        required: body.required.unwrap_or(true),
+        allow_multiple: body.allow_multiple,
+        options,
+        cap,
+    })
 }
 
 /// Checks a create request, returning the message to send back on refusal.
@@ -509,6 +954,13 @@ struct NewPoll {
 /// Split out from the handler so every rule below is testable without a
 /// database or an HTTP request.
 fn validate_new_poll(body: &CreatePollBody) -> Result<NewPoll, String> {
+    let kind = match body.kind.as_deref().map(str::trim) {
+        None | Some("") => Kind::Poll,
+        Some(raw) => {
+            Kind::parse(raw).ok_or_else(|| format!("kind must be one of: {}", Kind::allowed()))?
+        }
+    };
+
     let title = body.title.as_deref().unwrap_or("").trim().to_string();
     if title.is_empty() {
         return Err("A title is required".to_string());
@@ -535,36 +987,50 @@ fn validate_new_poll(body: &CreatePollBody) -> Result<NewPoll, String> {
             .ok_or_else(|| format!("duration must be one of: {}", Duration::allowed()))?,
     };
 
-    let raw_options = body.options.clone().unwrap_or_default();
-    let mut options: Vec<String> = Vec::with_capacity(raw_options.len());
-    for option in &raw_options {
-        let label = option.trim();
-        // Not skipped: a blank row means the admin left one half-filled, and
-        // dropping it silently would publish a poll that asks something other
-        // than what they were looking at.
-        if label.is_empty() {
-            return Err("Options cannot be blank".to_string());
-        }
-        if label.chars().count() > MAX_LABEL {
-            return Err(format!("Options must be {MAX_LABEL} characters or fewer"));
-        }
-        // Two identical options split the same answer across two bars, and
-        // nobody can read the result.
-        if options
-            .iter()
-            .any(|seen: &String| seen.to_lowercase() == label.to_lowercase())
-        {
-            return Err(format!("Duplicate option: {label}"));
-        }
-        options.push(label.to_string());
-    }
+    let raw_options = body.options.as_deref().unwrap_or_default();
+    let raw_questions = body.questions.as_deref().unwrap_or_default();
 
-    if options.len() < MIN_OPTIONS {
-        return Err(format!("A poll needs at least {MIN_OPTIONS} options"));
-    }
-    if options.len() > MAX_OPTIONS {
-        return Err(format!("A poll can have at most {MAX_OPTIONS} options"));
-    }
+    // The two shapes are refused when mixed rather than one half ignored.
+    // Either way round, the panel sent something other than what the admin
+    // was looking at, and publishing half of it would be a different poll.
+    let (options, questions, allow_multiple) = match kind {
+        Kind::Poll => {
+            if !raw_questions.is_empty() {
+                return Err("Only a form has questions; send kind \"form\"".to_string());
+            }
+            (validate_options(raw_options, "A poll")?, Vec::new(), body.allow_multiple)
+        }
+        Kind::Form => {
+            if !raw_options.is_empty() {
+                return Err("A form's options belong to its questions".to_string());
+            }
+            if body.allow_multiple {
+                return Err("On a form, multiple answers are chosen per question".to_string());
+            }
+            if raw_questions.len() < MIN_QUESTIONS {
+                return Err(format!("A form needs at least {MIN_QUESTIONS} question"));
+            }
+            if raw_questions.len() > MAX_QUESTIONS {
+                return Err(format!("A form can have at most {MAX_QUESTIONS} questions"));
+            }
+
+            let mut questions: Vec<NewQuestion> = Vec::with_capacity(raw_questions.len());
+            for (i, raw) in raw_questions.iter().enumerate() {
+                let question =
+                    validate_question(raw).map_err(|e| format!("Question {}: {e}", i + 1))?;
+                // The same question twice splits one answer across two sets of
+                // results, exactly as a duplicate option would.
+                if questions
+                    .iter()
+                    .any(|seen| seen.prompt.to_lowercase() == question.prompt.to_lowercase())
+                {
+                    return Err(format!("Question {}: asked twice", i + 1));
+                }
+                questions.push(question);
+            }
+            (Vec::new(), questions, false)
+        }
+    };
 
     let raw_audiences = body.audiences.clone().unwrap_or_default();
     let mut audiences: Vec<Audience> = Vec::new();
@@ -580,13 +1046,41 @@ fn validate_new_poll(body: &CreatePollBody) -> Result<NewPoll, String> {
     }
 
     Ok(NewPoll {
+        kind,
         title,
         description,
         duration,
-        allow_multiple: body.allow_multiple,
+        allow_multiple,
         options,
+        questions,
         audiences,
     })
+}
+
+/// Inserts option labels for a poll, or for one question when `question_id`
+/// is given. A no-op for an empty list, which a form's poll row has.
+async fn insert_options(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    poll_id: i64,
+    question_id: Option<i64>,
+    labels: &[String],
+) -> Result<(), AppError> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    let values = (0..labels.len())
+        .map(|_| "(?,?,?,?)")
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "INSERT INTO poll_options (poll_id, question_id, position, label) VALUES {values}"
+    );
+    let mut q = sqlx::query(&sql);
+    for (position, label) in labels.iter().enumerate() {
+        q = q.bind(poll_id).bind(question_id).bind(position as i32).bind(label);
+    }
+    q.execute(&mut **tx).await?;
+    Ok(())
 }
 
 /// POST /api/admin/polls — open a poll (admin only)
@@ -654,13 +1148,15 @@ async fn create_poll(
 
     let result = sqlx::query(
         "INSERT INTO polls
-            (title, description, duration, allow_multiple, created_at, created_by, closes_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (title, description, duration, allow_multiple, kind,
+             created_at, created_by, closes_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&new.title)
     .bind(&new.description)
     .bind(new.duration.as_str())
     .bind(new.allow_multiple)
+    .bind(new.kind.as_str())
     .bind(created_at)
     .bind(&admin.username)
     .bind(closes_at)
@@ -669,16 +1165,30 @@ async fn create_poll(
 
     let poll_id = result.last_insert_id() as i64;
 
-    let values = (0..new.options.len())
-        .map(|_| "(?,?,?)")
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!("INSERT INTO poll_options (poll_id, position, label) VALUES {values}");
-    let mut q = sqlx::query(&sql);
-    for (position, label) in new.options.iter().enumerate() {
-        q = q.bind(poll_id).bind(position as i32).bind(label);
+    insert_options(&mut tx, poll_id, None, &new.options).await?;
+
+    // One insert per question, because each question's options need the id
+    // it was given. Ten at most, inside the same transaction as the rest.
+    for (position, question) in new.questions.iter().enumerate() {
+        let result = sqlx::query(
+            "INSERT INTO poll_questions
+                (poll_id, position, kind, prompt, is_required, allow_multiple, min_date, max_date)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(poll_id)
+        .bind(position as i32)
+        .bind(question.kind.as_str())
+        .bind(&question.prompt)
+        .bind(question.required)
+        .bind(question.allow_multiple)
+        .bind(question.cap.map(|c| c.earliest()))
+        .bind(question.cap.map(|c| c.latest()))
+        .execute(&mut *tx)
+        .await?;
+
+        let question_id = result.last_insert_id() as i64;
+        insert_options(&mut tx, poll_id, Some(question_id), &question.options).await?;
     }
-    q.execute(&mut *tx).await?;
 
     let values = (0..new.audiences.len())
         .map(|_| "(?,?)")
@@ -707,10 +1217,12 @@ async fn create_poll(
     tx.commit().await?;
 
     log::info!(
-        "poll {} opened by {} ({} options, {} excluded)",
+        "{} {} opened by {} ({} options, {} questions, {} excluded)",
+        new.kind.as_str(),
         poll_id,
         admin.username,
         new.options.len(),
+        new.questions.len(),
         exclusion_ids.len()
     );
 
@@ -1023,12 +1535,24 @@ async fn poll_access(
             .await?;
     let selected: Vec<i64> = selected.into_iter().map(|(id,)| id).collect();
 
+    // A form answered only on its date questions has nothing in poll_votes.
+    let has_dates = row.is_form()
+        && sqlx::query_as::<_, (i64,)>(
+            "SELECT 1 FROM poll_date_answers WHERE poll_id = ? AND user_id = ? LIMIT 1",
+        )
+        .bind(poll_id)
+        .bind(&user_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .is_some();
+
     let body = serde_json::json!({
         "allowed": refusal.is_none(),
         "reason": refusal.map(|r| r.as_str()).unwrap_or("ok"),
         "eligible": !matches!(refusal, Some(Refusal::Excluded) | Some(Refusal::NotEligible)),
         "open": open,
-        "hasVoted": !selected.is_empty(),
+        "hasVoted": !selected.is_empty() || has_dates,
+        "kind": row.kind,
         "allowMultiple": row.allow_multiple,
         "selected": selected,
     });
@@ -1045,8 +1569,183 @@ async fn poll_access(
 
 #[derive(Debug, Deserialize)]
 pub struct VoteBody {
+    /// A poll's answer.
     #[serde(rename = "optionIds", default)]
     option_ids: Vec<i64>,
+    /// A form's answers, one entry per question answered.
+    answers: Option<Vec<AnswerBody>>,
+}
+
+/// One question's answer on a form.
+#[derive(Debug, Default, Deserialize)]
+pub struct AnswerBody {
+    #[serde(rename = "questionId")]
+    question_id: i64,
+    /// For a choice question.
+    #[serde(rename = "optionIds", default)]
+    option_ids: Vec<i64>,
+    /// For a date question, each `YYYY-MM-DD`.
+    #[serde(default)]
+    dates: Vec<String>,
+}
+
+/// A form question as voting needs it: its rules and which options are its.
+#[derive(Debug, Clone)]
+struct QuestionSpec {
+    id: i64,
+    kind: QuestionKind,
+    prompt: String,
+    required: bool,
+    allow_multiple: bool,
+    cap: Option<DateCap>,
+    options: Vec<i64>,
+}
+
+/// What a form ballot stores: options for `poll_votes`, dates for
+/// `poll_date_answers`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FormBallot {
+    options: Vec<i64>,
+    dates: Vec<(i64, NaiveDate)>,
+}
+
+/// Reduces a form's submitted answers to what will be stored, or says why not.
+///
+/// The same spirit as [`normalise_choice`], question by question: a repeated
+/// pick folds, but anything that disagrees with the question -- an option from
+/// another question, a date outside the window, two answers where one is
+/// allowed -- is refused rather than quietly trimmed into something the voter
+/// did not send. An answer with nothing in it counts as skipping the question,
+/// which is fine for an optional one.
+fn normalise_form_answers(
+    questions: &[QuestionSpec],
+    answers: &[AnswerBody],
+) -> Result<FormBallot, String> {
+    let mut ballot = FormBallot::default();
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut answered: HashSet<i64> = HashSet::new();
+
+    for answer in answers {
+        let question = questions
+            .iter()
+            .find(|q| q.id == answer.question_id)
+            .ok_or_else(|| "That question is not part of this form".to_string())?;
+
+        if !seen.insert(question.id) {
+            return Err(format!("\"{}\" was answered twice", question.prompt));
+        }
+
+        match question.kind {
+            QuestionKind::Choice => {
+                if !answer.dates.is_empty() {
+                    return Err(format!("\"{}\" takes options, not dates", question.prompt));
+                }
+                if answer.option_ids.is_empty() {
+                    continue;
+                }
+                let chosen = normalise_choice(&answer.option_ids, question.allow_multiple)
+                    .map_err(|e| format!("\"{}\": {e}", question.prompt))?;
+                // Every option must belong to *this* question -- not merely to
+                // this form, or an answer could land on a question it was never
+                // given for.
+                if chosen.iter().any(|id| !question.options.contains(id)) {
+                    return Err(format!(
+                        "\"{}\": those options do not belong to this question",
+                        question.prompt
+                    ));
+                }
+                ballot.options.extend(chosen);
+            }
+            QuestionKind::Date => {
+                if !answer.option_ids.is_empty() {
+                    return Err(format!("\"{}\" takes dates, not options", question.prompt));
+                }
+                if answer.dates.is_empty() {
+                    continue;
+                }
+                let mut dates: Vec<NaiveDate> = Vec::new();
+                for raw in &answer.dates {
+                    let date = polls::parse_date(raw).ok_or_else(|| {
+                        format!("\"{}\": dates must be written YYYY-MM-DD", question.prompt)
+                    })?;
+                    if let Some(cap) = question.cap {
+                        if !cap.contains(date) {
+                            return Err(format!(
+                                "\"{}\": pick a date from {} to {}",
+                                question.prompt,
+                                polls::format_date(cap.earliest()),
+                                polls::format_date(cap.latest())
+                            ));
+                        }
+                    }
+                    if !dates.contains(&date) {
+                        dates.push(date);
+                    }
+                }
+                if !question.allow_multiple && dates.len() > 1 {
+                    return Err(format!("\"{}\" accepts one date", question.prompt));
+                }
+                if dates.len() > MAX_DATE_PICKS {
+                    return Err(format!(
+                        "\"{}\": at most {MAX_DATE_PICKS} dates can be picked",
+                        question.prompt
+                    ));
+                }
+                ballot.dates.extend(dates.into_iter().map(|d| (question.id, d)));
+            }
+        }
+        answered.insert(question.id);
+    }
+
+    if let Some(missing) = questions
+        .iter()
+        .find(|q| q.required && !answered.contains(&q.id))
+    {
+        return Err(format!("\"{}\" needs an answer", missing.prompt));
+    }
+    if answered.is_empty() {
+        return Err("Answer at least one question".to_string());
+    }
+
+    Ok(ballot)
+}
+
+/// Loads a form's questions with the options each one owns.
+async fn question_specs(
+    pool: &sqlx::MySqlPool,
+    poll_id: i64,
+) -> Result<Vec<QuestionSpec>, AppError> {
+    let ids = [poll_id];
+    let questions = load_questions(pool, &ids, "?").await?;
+
+    let options: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT question_id, id FROM poll_options
+         WHERE poll_id = ? AND question_id IS NOT NULL",
+    )
+    .bind(poll_id)
+    .fetch_all(pool)
+    .await?;
+
+    // A question whose kind this build does not recognise cannot be answered,
+    // so it is left out rather than guessed at. Nothing writes one today.
+    Ok(questions
+        .iter()
+        .filter_map(|q| {
+            Some(QuestionSpec {
+                id: q.id,
+                kind: q.kind?,
+                prompt: q.prompt.clone(),
+                required: q.required,
+                allow_multiple: q.allow_multiple,
+                cap: q.cap(),
+                options: options
+                    .iter()
+                    .filter(|(question, _)| *question == q.id)
+                    .map(|(_, id)| *id)
+                    .collect(),
+            })
+        })
+        .collect())
 }
 
 /// Reduces a submitted set of choices to what will be stored.
@@ -1094,6 +1793,15 @@ async fn cast_vote(
 
     if !polls::is_live(row.ended_at, row.closes_at, now()) {
         return Err(AppError::Conflict(Refusal::Closed.message().to_string()));
+    }
+
+    if row.is_form() {
+        return cast_form_answers(&state, &row, &user_id, &body).await;
+    }
+    if body.answers.is_some() {
+        return Err(AppError::BadRequest(
+            "This poll asks one question: send optionIds".to_string(),
+        ));
     }
 
     let chosen = normalise_choice(&body.option_ids, row.allow_multiple)
@@ -1151,6 +1859,82 @@ async fn cast_vote(
         .ok_or_else(|| AppError::NotFound("Poll not found".to_string()))
 }
 
+/// The form half of `cast_vote`, reached once eligibility and the clock have
+/// both been checked.
+async fn cast_form_answers(
+    state: &web::Data<AppState>,
+    row: &PollRow,
+    user_id: &str,
+    body: &VoteBody,
+) -> Result<HttpResponse, AppError> {
+    let answers = match &body.answers {
+        Some(answers) if body.option_ids.is_empty() => answers,
+        _ => {
+            return Err(AppError::BadRequest(
+                "This is a form: send answers, one per question".to_string(),
+            ))
+        }
+    };
+
+    let questions = question_specs(&state.pool, row.id).await?;
+    let ballot = normalise_form_answers(&questions, answers).map_err(AppError::BadRequest)?;
+
+    // Replaced whole, across both tables, for the reason `cast_vote` gives:
+    // a changed answer and a first one are the same statements, and a failure
+    // part-way must not leave half a ballot behind.
+    let mut tx = state.pool.begin().await?;
+
+    sqlx::query("DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?")
+        .bind(row.id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM poll_date_answers WHERE poll_id = ? AND user_id = ?")
+        .bind(row.id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if !ballot.options.is_empty() {
+        let values = (0..ballot.options.len())
+            .map(|_| "(?,?,?)")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("INSERT INTO poll_votes (poll_id, user_id, option_id) VALUES {values}");
+        let mut q = sqlx::query(&sql);
+        for option_id in &ballot.options {
+            q = q.bind(row.id).bind(user_id).bind(option_id);
+        }
+        q.execute(&mut *tx).await?;
+    }
+
+    if !ballot.dates.is_empty() {
+        let values = (0..ballot.dates.len())
+            .map(|_| "(?,?,?,?)")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "INSERT INTO poll_date_answers (poll_id, question_id, user_id, answer_date)
+             VALUES {values}"
+        );
+        let mut q = sqlx::query(&sql);
+        for (question_id, date) in &ballot.dates {
+            q = q.bind(row.id).bind(question_id).bind(user_id).bind(date);
+        }
+        q.execute(&mut *tx).await?;
+    }
+
+    tx.commit().await?;
+
+    let fresh = load_one(&state.pool, row.id).await?;
+    let out = poll_response(&state.pool, vec![fresh], Some(user_id)).await?;
+
+    out.into_iter()
+        .next()
+        .map(|poll| HttpResponse::Ok().json(poll))
+        .ok_or_else(|| AppError::NotFound("Poll not found".to_string()))
+}
+
 /// POST /api/admin/polls/{id}/end — close a poll now (admin only)
 async fn end_poll(
     state: web::Data<AppState>,
@@ -1194,7 +1978,7 @@ async fn end_poll(
 /// wrong audience, a test -- rather than one that has simply run its course:
 /// ending keeps the results, this does not. The poll and everything recorded
 /// for it go together, since every poll table cascades from `polls`: its
-/// options, audiences, exclusions and every vote cast. Live and past polls
+/// questions, options, audiences, exclusions and every answer given. Live and past polls
 /// alike; there is no undo.
 ///
 /// Panel only, like the file and season writes: it destroys data no backup
@@ -1210,11 +1994,17 @@ async fn delete_poll(
     let poll_id = path.into_inner();
     // Read first so the log says what was lost: the poll itself is gone after.
     let row = load_one(&state.pool, poll_id).await?;
-    let (voters,): (i64,) =
-        sqlx::query_as("SELECT COUNT(DISTINCT user_id) FROM poll_votes WHERE poll_id = ?")
-            .bind(poll_id)
-            .fetch_one(&state.pool)
-            .await?;
+    let (voters,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT user_id) FROM (
+             SELECT user_id FROM poll_votes WHERE poll_id = ?
+             UNION ALL
+             SELECT user_id FROM poll_date_answers WHERE poll_id = ?
+         ) answers",
+    )
+    .bind(poll_id)
+    .bind(poll_id)
+    .fetch_one(&state.pool)
+    .await?;
 
     let result = sqlx::query("DELETE FROM polls WHERE id = ?")
         .bind(poll_id)
@@ -1373,12 +2163,10 @@ mod tests {
     fn body(options: &[&str], audiences: &[&str]) -> CreatePollBody {
         CreatePollBody {
             title: Some("New spawn build?".to_string()),
-            description: None,
             duration: Some("3d".to_string()),
-            allow_multiple: false,
             options: Some(options.iter().map(|s| s.to_string()).collect()),
             audiences: Some(audiences.iter().map(|s| s.to_string()).collect()),
-            exclusions: Vec::new(),
+            ..CreatePollBody::default()
         }
     }
 
@@ -1703,5 +2491,388 @@ mod tests {
 
         let permanent = Duration::parse("permanent").unwrap();
         assert!(!was_extended(Some(&permanent), created, None));
+    }
+    // ------------------------------------------------------------------ forms
+
+    fn choice(prompt: &str, options: &[&str]) -> QuestionBody {
+        QuestionBody {
+            kind: Some("choice".to_string()),
+            prompt: Some(prompt.to_string()),
+            options: Some(options.iter().map(|s| s.to_string()).collect()),
+            ..QuestionBody::default()
+        }
+    }
+
+    fn date(prompt: &str, min: &str, max: &str) -> QuestionBody {
+        QuestionBody {
+            kind: Some("date".to_string()),
+            prompt: Some(prompt.to_string()),
+            min_date: Some(min.to_string()),
+            max_date: Some(max.to_string()),
+            ..QuestionBody::default()
+        }
+    }
+
+    fn form(questions: Vec<QuestionBody>) -> CreatePollBody {
+        CreatePollBody {
+            kind: Some("form".to_string()),
+            title: Some("Season 9 launch".to_string()),
+            duration: Some("7d".to_string()),
+            questions: Some(questions),
+            audiences: Some(vec!["members".to_string()]),
+            ..CreatePollBody::default()
+        }
+    }
+
+    fn day(s: &str) -> NaiveDate {
+        polls::parse_date(s).unwrap()
+    }
+
+    /// Every client written before forms existed sends no kind at all.
+    #[test]
+    fn a_request_with_no_kind_is_a_poll() {
+        let poll = validate_new_poll(&valid()).unwrap();
+        assert_eq!(poll.kind, Kind::Poll);
+        assert!(poll.questions.is_empty());
+    }
+
+    #[test]
+    fn a_form_with_a_choice_and_a_date_question_is_accepted() {
+        let new = validate_new_poll(&form(vec![
+            choice("Modpack?", &["Heavy", "Light"]),
+            date("Launch day?", "2026-12-01", "2026-12-31"),
+        ]))
+        .unwrap();
+
+        assert_eq!(new.kind, Kind::Form);
+        assert!(new.options.is_empty(), "a form's options live on its questions");
+        assert_eq!(new.questions.len(), 2);
+
+        assert_eq!(new.questions[0].kind, QuestionKind::Choice);
+        assert_eq!(new.questions[0].options, vec!["Heavy", "Light"]);
+        assert_eq!(new.questions[0].cap, None);
+        assert!(new.questions[0].required, "required unless said otherwise");
+
+        assert_eq!(new.questions[1].kind, QuestionKind::Date);
+        assert!(new.questions[1].options.is_empty());
+        let cap = new.questions[1].cap.expect("a date question has a window");
+        assert_eq!(cap.earliest(), day("2026-12-01"));
+        assert_eq!(cap.latest(), day("2026-12-31"));
+    }
+
+    /// A form of one date question is how a "pick a date" poll is made.
+    #[test]
+    fn a_form_may_ask_a_single_question() {
+        assert!(validate_new_poll(&form(vec![date("When?", "2026-12-01", "2026-12-07")])).is_ok());
+    }
+
+    #[test]
+    fn a_form_needs_between_one_and_ten_questions() {
+        assert!(validate_new_poll(&form(vec![])).is_err());
+
+        let ten = (0..MAX_QUESTIONS)
+            .map(|i| choice(&format!("Q{i}"), &["A", "B"]))
+            .collect();
+        assert!(validate_new_poll(&form(ten)).is_ok());
+
+        let eleven = (0..=MAX_QUESTIONS)
+            .map(|i| choice(&format!("Q{i}"), &["A", "B"]))
+            .collect();
+        assert!(validate_new_poll(&form(eleven)).is_err());
+    }
+
+    /// Mixing the two shapes means the client sent something other than what
+    /// the admin was looking at, so neither half is quietly dropped.
+    #[test]
+    fn the_two_shapes_are_refused_when_mixed() {
+        let mut b = form(vec![choice("Q", &["A", "B"])]);
+        b.options = Some(vec!["Stray".to_string(), "Options".to_string()]);
+        assert!(validate_new_poll(&b).is_err(), "a form with top-level options");
+
+        let mut b = form(vec![choice("Q", &["A", "B"])]);
+        b.allow_multiple = true;
+        assert!(validate_new_poll(&b).is_err(), "multiple answers are per question on a form");
+
+        let mut b = valid();
+        b.questions = Some(vec![choice("Q", &["A", "B"])]);
+        assert!(validate_new_poll(&b).is_err(), "a poll with questions");
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused() {
+        let mut b = valid();
+        b.kind = Some("survey".to_string());
+        assert!(validate_new_poll(&b).is_err());
+
+        let mut q = choice("Q", &["A", "B"]);
+        q.kind = Some("text".to_string());
+        assert!(validate_new_poll(&form(vec![q])).is_err());
+
+        let mut q = choice("Q", &["A", "B"]);
+        q.kind = None;
+        assert!(validate_new_poll(&form(vec![q])).is_err(), "a question must say what it takes");
+    }
+
+    #[test]
+    fn errors_name_the_question_they_are_about() {
+        let err = validate_new_poll(&form(vec![
+            choice("Fine", &["A", "B"]),
+            choice("Broken", &["Only one"]),
+        ]))
+        .unwrap_err();
+
+        assert!(err.starts_with("Question 2:"), "{err}");
+        assert!(err.contains("choice question"), "not \"a poll\": {err}");
+    }
+
+    #[test]
+    fn a_question_needs_a_prompt_and_may_not_repeat_another() {
+        assert!(validate_new_poll(&form(vec![choice("   ", &["A", "B"])])).is_err());
+        assert!(validate_new_poll(&form(vec![
+            choice("Modpack?", &["A", "B"]),
+            choice("modpack?", &["C", "D"]),
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn a_choice_question_follows_the_same_option_rules_as_a_poll() {
+        assert!(validate_new_poll(&form(vec![choice("Q", &["A", " "])])).is_err(), "blank");
+        assert!(validate_new_poll(&form(vec![choice("Q", &["A", "a"])])).is_err(), "duplicate");
+
+        let mut q = choice("Q", &["A", "B"]);
+        q.min_date = Some("2026-12-01".to_string());
+        assert!(validate_new_poll(&form(vec![q])).is_err(), "a choice question has no dates");
+    }
+
+    /// The caps are the point of a date question: without them the result is
+    /// a scatter of stray dates nobody can read.
+    #[test]
+    fn a_date_question_needs_both_caps_in_order() {
+        let mut q = date("When?", "2026-12-01", "2026-12-31");
+        q.max_date = None;
+        assert!(validate_new_poll(&form(vec![q])).is_err(), "no latest date");
+
+        let mut q = date("When?", "2026-12-01", "2026-12-31");
+        q.min_date = Some("".to_string());
+        assert!(validate_new_poll(&form(vec![q])).is_err(), "a blank earliest date");
+
+        assert!(
+            validate_new_poll(&form(vec![date("When?", "2026-12-31", "2026-12-01")])).is_err(),
+            "ending before it starts"
+        );
+        assert!(
+            validate_new_poll(&form(vec![date("When?", "2026-12-1", "2026-12-31")])).is_err(),
+            "a loosely written date"
+        );
+        assert!(
+            validate_new_poll(&form(vec![date("When?", "2026-01-01", "2027-06-01")])).is_err(),
+            "wider than a year"
+        );
+
+        let mut q = date("When?", "2026-12-01", "2026-12-31");
+        q.options = Some(vec!["A".to_string(), "B".to_string()]);
+        assert!(validate_new_poll(&form(vec![q])).is_err(), "a date question has no options");
+    }
+
+    #[test]
+    fn an_optional_question_says_so() {
+        let mut q = date("Backup day?", "2026-12-01", "2026-12-31");
+        q.required = Some(false);
+        let new = validate_new_poll(&form(vec![choice("Q", &["A", "B"]), q])).unwrap();
+        assert!(!new.questions[1].required);
+    }
+
+    // ---------------------------------------------------------- form answers
+
+    fn specs() -> Vec<QuestionSpec> {
+        vec![
+            QuestionSpec {
+                id: 1,
+                kind: QuestionKind::Choice,
+                prompt: "Modpack?".to_string(),
+                required: true,
+                allow_multiple: false,
+                cap: None,
+                options: vec![10, 11],
+            },
+            QuestionSpec {
+                id: 2,
+                kind: QuestionKind::Date,
+                prompt: "Launch day?".to_string(),
+                required: true,
+                allow_multiple: false,
+                cap: Some(DateCap::new(day("2026-12-01"), day("2026-12-31")).unwrap()),
+                options: vec![],
+            },
+            QuestionSpec {
+                id: 3,
+                kind: QuestionKind::Date,
+                prompt: "Which days can you make?".to_string(),
+                required: false,
+                allow_multiple: true,
+                cap: Some(DateCap::new(day("2026-12-01"), day("2026-12-31")).unwrap()),
+                options: vec![],
+            },
+        ]
+    }
+
+    fn pick(question_id: i64, options: &[i64]) -> AnswerBody {
+        AnswerBody { question_id, option_ids: options.to_vec(), ..AnswerBody::default() }
+    }
+
+    fn on(question_id: i64, dates: &[&str]) -> AnswerBody {
+        AnswerBody {
+            question_id,
+            dates: dates.iter().map(|s| s.to_string()).collect(),
+            ..AnswerBody::default()
+        }
+    }
+
+    #[test]
+    fn a_complete_form_ballot_is_split_into_options_and_dates() {
+        let ballot = normalise_form_answers(
+            &specs(),
+            &[pick(1, &[11]), on(2, &["2026-12-05"]), on(3, &["2026-12-06", "2026-12-07"])],
+        )
+        .unwrap();
+
+        assert_eq!(ballot.options, vec![11]);
+        assert_eq!(
+            ballot.dates,
+            vec![
+                (2, day("2026-12-05")),
+                (3, day("2026-12-06")),
+                (3, day("2026-12-07")),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_optional_question_may_be_skipped_but_a_required_one_may_not() {
+        assert!(normalise_form_answers(&specs(), &[pick(1, &[10]), on(2, &["2026-12-05"])]).is_ok());
+        assert!(
+            normalise_form_answers(&specs(), &[pick(1, &[10]), on(2, &["2026-12-05"]), on(3, &[])])
+                .is_ok(),
+            "an empty answer is a skip"
+        );
+
+        let err = normalise_form_answers(&specs(), &[pick(1, &[10])]).unwrap_err();
+        assert!(err.contains("Launch day?"), "says which question is missing: {err}");
+
+        let err = normalise_form_answers(&specs(), &[pick(1, &[10]), on(2, &[])]).unwrap_err();
+        assert!(err.contains("Launch day?"), "an empty answer to a required question: {err}");
+    }
+
+    #[test]
+    fn a_form_with_nothing_answered_is_refused_even_when_all_optional() {
+        let mut all_optional = specs();
+        for q in &mut all_optional {
+            q.required = false;
+        }
+        assert!(normalise_form_answers(&all_optional, &[]).is_err());
+        assert!(normalise_form_answers(&all_optional, &[on(3, &[])]).is_err());
+    }
+
+    /// The caps are enforced on the way in, not just drawn in the picker.
+    #[test]
+    fn a_date_outside_the_window_is_refused() {
+        let ok = |d: &str| normalise_form_answers(&specs(), &[pick(1, &[10]), on(2, &[d])]);
+
+        assert!(ok("2026-12-01").is_ok(), "the earliest day itself");
+        assert!(ok("2026-12-31").is_ok(), "the latest day itself");
+        assert!(ok("2026-11-30").is_err(), "a day before");
+        assert!(ok("2027-01-01").is_err(), "a day after");
+        assert!(ok("2026-12-05T12:00:00Z").is_err(), "a date with a time on it");
+        assert!(ok("tomorrow").is_err());
+    }
+
+    #[test]
+    fn a_single_date_question_takes_one_date_and_repeats_fold() {
+        let base = |dates: &[&str]| normalise_form_answers(&specs(), &[pick(1, &[10]), on(2, dates)]);
+
+        assert!(base(&["2026-12-05", "2026-12-06"]).is_err(), "two different dates");
+        assert_eq!(
+            base(&["2026-12-05", "2026-12-05"]).unwrap().dates,
+            vec![(2, day("2026-12-05"))],
+            "the same date twice is one date"
+        );
+    }
+
+    #[test]
+    fn a_multi_date_question_is_capped_at_a_month_of_picks() {
+        let mut specs = specs();
+        specs[2].cap = Some(DateCap::new(day("2026-01-01"), day("2026-12-31")).unwrap());
+        let many: Vec<String> = (1..=MAX_DATE_PICKS as u32 + 1)
+            .map(|i| polls::format_date(day("2026-01-01") + chrono::Duration::days(i as i64)))
+            .collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+
+        let answers = |dates: &[&str]| {
+            vec![pick(1, &[10]), on(2, &["2026-12-05"]), on(3, dates)]
+        };
+        assert!(normalise_form_answers(&specs, &answers(&refs[..MAX_DATE_PICKS])).is_ok());
+        assert!(normalise_form_answers(&specs, &answers(&refs)).is_err());
+    }
+
+    /// An option id from another question on the same form must not count:
+    /// it would land on a question the voter never answered.
+    #[test]
+    fn an_option_from_another_question_is_refused() {
+        let mut specs = specs();
+        specs.push(QuestionSpec {
+            id: 4,
+            kind: QuestionKind::Choice,
+            prompt: "Difficulty?".to_string(),
+            required: false,
+            allow_multiple: false,
+            cap: None,
+            options: vec![20, 21],
+        });
+
+        assert!(normalise_form_answers(
+            &specs,
+            &[pick(1, &[20]), on(2, &["2026-12-05"])]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn an_answer_must_suit_its_question() {
+        assert!(
+            normalise_form_answers(&specs(), &[on(1, &["2026-12-05"]), on(2, &["2026-12-05"])])
+                .is_err(),
+            "dates for a choice question"
+        );
+        assert!(
+            normalise_form_answers(&specs(), &[pick(1, &[10]), pick(2, &[10])]).is_err(),
+            "options for a date question"
+        );
+        assert!(
+            normalise_form_answers(&specs(), &[pick(1, &[10, 11]), on(2, &["2026-12-05"])])
+                .is_err(),
+            "two options on a single-answer question"
+        );
+    }
+
+    #[test]
+    fn a_question_answered_twice_or_not_on_the_form_is_refused() {
+        assert!(normalise_form_answers(
+            &specs(),
+            &[pick(1, &[10]), pick(1, &[11]), on(2, &["2026-12-05"])]
+        )
+        .is_err());
+        assert!(normalise_form_answers(
+            &specs(),
+            &[pick(1, &[10]), on(2, &["2026-12-05"]), pick(99, &[1])]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn leaders_need_more_than_zero_votes() {
+        assert_eq!(mark_leaders(&[2, 5, 5]), vec![false, true, true]);
+        assert_eq!(mark_leaders(&[0, 0]), vec![false, false]);
+        assert_eq!(mark_leaders(&[]), Vec::<bool>::new());
     }
 }

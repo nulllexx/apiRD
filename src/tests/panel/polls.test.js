@@ -94,13 +94,34 @@ function buildPage() {
     add(doc.body, 'div', 'poll-alert');
 
     const form = add(doc.body, 'form', 'pollCreateForm');
+
+    const kinds = ['poll', 'form'].map(value => {
+        const radio = add(form, 'input', null, 'pollKind');
+        radio.value = value;
+        radio.checked = value === 'poll';
+        return radio;
+    });
+    // What the browser's reset does to the parts these tests read: the type
+    // goes back to its default. Without this the shim has no reset at all, and
+    // the success path of submitPoll would throw before it cleared anything.
+    form.reset = () => kinds.forEach(radio => { radio.checked = radio.value === 'poll'; });
+
+    add(form, 'label', 'pollTitleLabel').textContent = 'Question';
     add(form, 'input', 'pollTitle').value = '';
     add(form, 'textarea', 'pollDescription').value = '';
     add(form, 'select', 'pollDuration').value = '3d';
-    add(form, 'div', 'pollOptions');
-    add(form, 'button', 'pollAddOption');
-    add(form, 'p', 'pollOptionCount');
-    add(form, 'input', 'pollAllowMultiple').checked = false;
+
+    const single = add(form, 'div', 'pollSingleFields');
+    add(single, 'div', 'pollOptions');
+    add(single, 'button', 'pollAddOption');
+    add(single, 'p', 'pollOptionCount');
+    add(single, 'input', 'pollAllowMultiple').checked = false;
+
+    const fields = add(form, 'div', 'pollFormFields');
+    fields.hidden = true;
+    add(fields, 'div', 'pollQuestions');
+    add(fields, 'button', 'pollAddQuestion');
+    add(fields, 'p', 'pollQuestionCount');
 
     for (const value of ['everyone', 'admins', 'members', 'ogs']) {
         const box = add(form, 'input', null, 'pollAudience');
@@ -608,7 +629,7 @@ test('the form is cleared once a poll is open', async () => {
     const { ctx, doc } = await submit();
 
     assert.deepEqual(ctx.pollExclusions, [], 'exclusions must not carry into the next poll');
-    assert.equal(doc.querySelectorAll('.poll-option-row').length, 2, 'options return to the floor');
+    assert.equal(doc.querySelectorAll('#pollOptions .poll-option-row').length, 2, 'options return to the floor');
     assert.equal(ctx.pollPage.live, 1, 'and the live list jumps to where the new poll is');
 });
 
@@ -827,4 +848,341 @@ test('a refused delete says why, frees the button and redraws', async () => {
     assert.equal(alertText(), 'Poll not found');
     assert.equal(button.disabled, false);
     assert.equal(listed, 2, 'someone else may have deleted it; the lists should say so');
+});
+
+// ---------------------------------------------------------------------------
+// Forms: the question builder
+// ---------------------------------------------------------------------------
+
+/** Flips the type switch to Form, as clicking the radio does. */
+function chooseForm(doc, ctx) {
+    for (const radio of doc.querySelectorAll('.pollKind')) radio.checked = radio.value === 'form';
+    ctx.syncPollKind();
+}
+
+const questionCards = doc => doc.querySelectorAll('#pollQuestions .poll-question');
+
+test('choosing Form swaps the options for a question builder', () => {
+    const { doc, ctx } = setup();
+    ctx.resetPollOptions();
+
+    chooseForm(doc, ctx);
+
+    assert.ok(doc.getElementById('pollSingleFields').hidden, 'the single question\'s options go');
+    assert.ok(!doc.getElementById('pollFormFields').hidden, 'and the builder appears');
+    assert.equal(doc.getElementById('pollTitleLabel').textContent, 'Title');
+    assert.equal(doc.getElementById('pollCreateBtn').textContent, 'Open form');
+    assert.equal(questionCards(doc).length, 1, 'starting with one question');
+
+    for (const radio of doc.querySelectorAll('.pollKind')) radio.checked = radio.value === 'poll';
+    ctx.syncPollKind();
+    assert.ok(!doc.getElementById('pollSingleFields').hidden, 'and back again');
+    assert.equal(doc.getElementById('pollTitleLabel').textContent, 'Question');
+});
+
+test('a question starts as a choice with two options', () => {
+    const { doc, ctx } = setup();
+    chooseForm(doc, ctx);
+    const card = questionCards(doc)[0];
+
+    assert.equal(card.querySelector('.poll-question-kind').value, 'choice');
+    assert.ok(card.querySelector('.poll-question-required').checked, 'required by default');
+    assert.equal(card.querySelectorAll('.poll-question-options .poll-option-row').length, 2);
+    assert.ok(!card.querySelector('.poll-question-choices').hidden);
+    assert.ok(card.querySelector('.poll-question-dates').hidden, 'no date window on a choice question');
+});
+
+test('a question\'s options grow to ten and its remove buttons lock at two', () => {
+    const { doc, ctx } = setup();
+    chooseForm(doc, ctx);
+    const card = questionCards(doc)[0];
+    const add = card.querySelector('.poll-question-add-option');
+
+    for (const btn of card.querySelectorAll('.poll-option-remove')) assert.ok(btn.disabled);
+
+    for (let i = 2; i < 10; i++) add.dispatch('click');
+    assert.equal(card.querySelectorAll('.poll-question-options .poll-option-row').length, 10);
+    assert.ok(add.disabled, 'add is off at ten');
+
+    card.querySelectorAll('.poll-option-remove')[0].dispatch('click');
+    assert.equal(card.querySelectorAll('.poll-question-options .poll-option-row').length, 9,
+        'removing a question\'s option re-checks that question, not the poll\'s options');
+    assert.ok(!add.disabled);
+});
+
+test('switching a question to a date shows its window, defaulting to the next month', () => {
+    const { doc, ctx } = setup();
+    chooseForm(doc, ctx);
+    const card = questionCards(doc)[0];
+
+    card.querySelector('.poll-question-kind').value = 'date';
+    card.querySelector('.poll-question-kind').dispatch('change');
+
+    assert.ok(card.querySelector('.poll-question-choices').hidden);
+    assert.ok(!card.querySelector('.poll-question-dates').hidden);
+    assert.equal(card.querySelector('.poll-question-min').value, ctx.pollLocalDate(0));
+    assert.equal(card.querySelector('.poll-question-max').value, ctx.pollLocalDate(30));
+    assert.match(card.querySelector('.poll-question-note').textContent, /\(31 days\)/);
+    assert.equal(card.querySelector('.poll-question-multiple-label').textContent,
+        'Allow picking several dates');
+});
+
+test('a date window that is inverted or too wide is called out as it is typed', () => {
+    const { doc, ctx } = setup();
+    chooseForm(doc, ctx);
+    const card = questionCards(doc)[0];
+    card.querySelector('.poll-question-kind').value = 'date';
+    const min = card.querySelector('.poll-question-min');
+    const max = card.querySelector('.poll-question-max');
+    const note = card.querySelector('.poll-question-note');
+
+    min.value = '2026-12-31';
+    max.value = '2026-12-01';
+    max.dispatch('input');
+    assert.match(note.textContent, /before the earliest/);
+    assert.match(note.className, /warn/);
+
+    min.value = '2026-01-01';
+    max.value = '2027-06-01';
+    max.dispatch('input');
+    assert.match(note.textContent, /at most 366 days/);
+
+    max.value = '2026-01-01';
+    max.dispatch('input');
+    assert.match(note.textContent, /\(1 day\)/, 'a single day is a fine window');
+    assert.doesNotMatch(note.className, /warn/);
+});
+
+test('questions run from one to ten', () => {
+    const { doc, ctx } = setup();
+    chooseForm(doc, ctx);
+
+    assert.ok(questionCards(doc)[0].querySelector('.poll-question-remove').disabled,
+        'the only question cannot be removed');
+
+    for (let i = 1; i < 10; i++) ctx.addPollQuestion();
+    assert.equal(questionCards(doc).length, 10);
+    assert.ok(doc.getElementById('pollAddQuestion').disabled);
+    assert.equal(doc.getElementById('pollQuestionCount').textContent, '10 questions is the maximum.');
+    assert.equal(ctx.addPollQuestion(), null, 'an eleventh is not added');
+
+    questionCards(doc)[3].querySelector('.poll-question-remove').dispatch('click');
+    assert.equal(questionCards(doc).length, 9);
+    assert.equal(questionCards(doc)[3].querySelector('.poll-question-number').textContent,
+        'Question 4', 'the rest renumber');
+});
+
+// ---------------------------------------------------------------------------
+// Forms: submitting
+// ---------------------------------------------------------------------------
+
+/** Builds a form of the given questions in the page, submits it, and reports
+ *  what reached the network. Each question is { kind, prompt, options } or
+ *  { kind: 'date', prompt, min, max }, with optional required/multiple. */
+async function submitForm(questions, over = {}) {
+    let sent = null;
+    const { doc, ctx, alertText } = setup(async (url, init) => {
+        sent = JSON.parse(init.body);
+        return { ok: true, json: async () => ({ id: 9 }) };
+    });
+
+    ctx.resetPollOptions();
+    chooseForm(doc, ctx);
+    doc.getElementById('pollTitle').value = over.title !== undefined ? over.title : 'Season 9 launch';
+
+    while (questionCards(doc).length < questions.length) ctx.addPollQuestion();
+    questions.forEach((q, i) => {
+        const card = questionCards(doc)[i];
+        card.querySelector('.poll-question-prompt').value = q.prompt;
+        card.querySelector('.poll-question-kind').value = q.kind || 'choice';
+        if (q.required === false) card.querySelector('.poll-question-required').checked = false;
+        if (q.multiple) card.querySelector('.poll-question-multiple').checked = true;
+        if (q.kind === 'date') {
+            card.querySelector('.poll-question-min').value = q.min;
+            card.querySelector('.poll-question-max').value = q.max;
+        } else {
+            const rows = card.querySelector('.poll-question-options');
+            while (rows.querySelectorAll('.poll-option-row').length < q.options.length) {
+                card.querySelector('.poll-question-add-option').dispatch('click');
+            }
+            rows.querySelectorAll('.poll-option').forEach((input, j) => { input.value = q.options[j]; });
+        }
+        ctx.syncPollQuestion(card);
+    });
+
+    await ctx.submitPoll({ preventDefault() {} });
+    return { sent, alert: alertText(), ctx, doc };
+}
+
+test('a form is sent with its questions, and none of a poll\'s fields', async () => {
+    const { sent, alert } = await submitForm([
+        { prompt: 'Modpack?', options: ['Heavy', 'Light'] },
+        { kind: 'date', prompt: 'Launch day?', min: '2026-12-01', max: '2026-12-31' },
+        { kind: 'date', prompt: 'Days you can make?', min: '2026-12-01', max: '2026-12-31',
+          required: false, multiple: true },
+    ]);
+
+    assert.equal(alert, 'Form opened.');
+    assert.equal(sent.kind, 'form');
+    assert.equal(sent.title, 'Season 9 launch');
+    assert.ok(!('options' in sent), 'a form has no top-level options');
+    assert.ok(!('allowMultiple' in sent), 'multiple answers are per question');
+    assert.deepEqual(sent.questions, [
+        { kind: 'choice', prompt: 'Modpack?', required: true, allowMultiple: false,
+          options: ['Heavy', 'Light'] },
+        { kind: 'date', prompt: 'Launch day?', required: true, allowMultiple: false,
+          minDate: '2026-12-01', maxDate: '2026-12-31' },
+        { kind: 'date', prompt: 'Days you can make?', required: false, allowMultiple: true,
+          minDate: '2026-12-01', maxDate: '2026-12-31' },
+    ]);
+});
+
+test('a single poll says it is one', async () => {
+    const { sent } = await submit();
+    assert.equal(sent.kind, 'poll');
+    assert.ok(!('questions' in sent));
+});
+
+test('a form with no title is never sent', async () => {
+    const { sent, alert } = await submitForm([{ prompt: 'Q', options: ['A', 'B'] }], { title: ' ' });
+    assert.equal(sent, null);
+    assert.match(alert, /form a title/);
+});
+
+test('a form\'s ordinary mistakes are caught before sending, naming the question', async () => {
+    const cases = [
+        [[{ prompt: '  ', options: ['A', 'B'] }], /Question 1 is blank/],
+        [[{ prompt: 'Q', options: ['A', 'B'] }, { prompt: 'q', options: ['C', 'D'] }],
+            /Question 2 repeats/],
+        [[{ prompt: 'Q', options: ['A', ' '] }], /Question 1: fill in every option/],
+        [[{ prompt: 'Q', options: ['A', 'a'] }], /Question 1: two options both say/],
+        [[{ kind: 'date', prompt: 'When?', min: '', max: '2026-12-31' }],
+            /needs an earliest and a latest date/],
+        [[{ kind: 'date', prompt: 'When?', min: '2026-12-31', max: '2026-12-01' }],
+            /latest date is before the earliest/],
+        [[{ kind: 'date', prompt: 'When?', min: '2026-01-01', max: '2027-06-01' }],
+            /at most 366 days/],
+    ];
+
+    for (const [questions, message] of cases) {
+        const { sent, alert } = await submitForm(questions);
+        assert.equal(sent, null, `should not send: ${message}`);
+        assert.match(alert, message);
+    }
+});
+
+test('the builder returns to a single question once a form is open', async () => {
+    const { doc, ctx } = await submitForm([
+        { prompt: 'Q1', options: ['A', 'B'] },
+        { prompt: 'Q2', options: ['C', 'D'] },
+    ]);
+
+    assert.equal(ctx.pollKind(), 'poll', 'the type resets');
+    assert.ok(!doc.getElementById('pollSingleFields').hidden);
+    assert.ok(doc.getElementById('pollFormFields').hidden);
+    assert.equal(questionCards(doc).length, 1, 'and the next form starts from one question');
+    assert.equal(questionCards(doc)[0].querySelector('.poll-question-prompt').value, '');
+});
+
+// ---------------------------------------------------------------------------
+// Forms: results
+// ---------------------------------------------------------------------------
+
+const form = (over = {}) => poll(Object.assign({
+    kind: 'form',
+    title: 'Season 9 launch',
+    voters: 4,
+    options: [],
+    questions: [
+        { id: 1, kind: 'choice', prompt: 'Modpack?', required: true, allowMultiple: false,
+          answered: 4, dates: [],
+          options: [
+              { id: 10, label: 'Heavy', votes: 3, percent: 75, leading: true },
+              { id: 11, label: 'Light', votes: 1, percent: 25, leading: false },
+          ] },
+        { id: 2, kind: 'date', prompt: 'Launch day?', required: true, allowMultiple: false,
+          minDate: '2026-12-01', maxDate: '2026-12-31', answered: 4, options: [],
+          dates: [
+              { date: '2026-12-05', votes: 3, percent: 75, leading: true },
+              { date: '2026-12-12', votes: 1, percent: 25, leading: false },
+          ] },
+        { id: 3, kind: 'date', prompt: 'Backup day?', required: false, allowMultiple: true,
+          minDate: '2026-12-01', maxDate: '2026-12-31', answered: 0, options: [], dates: [] },
+    ],
+}, over));
+
+test('a form shows each question with its own results', () => {
+    const { ctx } = setup();
+    const card = ctx.renderPoll(form());
+    const blocks = card.querySelectorAll('.poll-q-result');
+
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0].querySelector('.poll-q-title').textContent, '1. Modpack?');
+    assert.equal(blocks[0].querySelectorAll('.poll-bar-row').length, 2);
+    assert.ok(blocks[0].querySelectorAll('.poll-bar-row')[0].classList.contains('leading'));
+
+    const dates = blocks[1].querySelectorAll('.poll-bar-row');
+    assert.equal(dates.length, 2, 'one bar per date somebody picked');
+    assert.match(dates[0].querySelector('.poll-bar-name').textContent, /5/);
+    assert.match(dates[0].querySelector('.poll-bar-name').textContent, /Dec/);
+    assert.equal(dates[0].querySelector('.poll-bar-fill').style.width, '75%');
+
+    assert.match(blocks[2].querySelector('.poll-q-meta').textContent, /optional/);
+    assert.match(blocks[2].querySelector('.poll-q-meta').textContent, /0 answered/);
+    assert.equal(blocks[2].querySelector('.poll-empty').textContent, 'No dates picked yet.');
+});
+
+test('a form counts respondents and says how many questions it has', () => {
+    const { ctx } = setup();
+    const meta = ctx.renderPoll(form()).querySelector('.poll-meta').textContent;
+
+    assert.match(meta, /^Form · 3 questions/);
+    assert.match(meta, /4 respondents/);
+    assert.match(meta, /of the people who answered it/);
+    assert.match(ctx.renderPoll(form({ voters: 1 })).querySelector('.poll-meta').textContent,
+        /1 respondent ·/);
+});
+
+test('a form has no bars of its own outside its questions', () => {
+    const { ctx } = setup();
+    const card = ctx.renderPoll(form());
+    const outside = card.querySelectorAll('.poll-bar-row').length -
+        card.querySelectorAll('.poll-q-result .poll-bar-row').length;
+    assert.equal(outside, 0);
+});
+
+/// A date has no time zone. Read as a UTC instant and drawn in local time, the
+/// 5th becomes the 4th for everyone west of Greenwich.
+test('a date reads as the same day in every time zone', () => {
+    const before = process.env.TZ;
+    try {
+        for (const zone of ['America/Los_Angeles', 'Pacific/Auckland', 'UTC']) {
+            process.env.TZ = zone;
+            const { ctx } = setup();
+            assert.match(ctx.pollDay('2026-12-05'), /\b5\b/, `in ${zone}`);
+            assert.doesNotMatch(ctx.pollDay('2026-12-05'), /\b4\b|\b6\b/, `in ${zone}`);
+        }
+    } finally {
+        if (before === undefined) delete process.env.TZ; else process.env.TZ = before;
+    }
+});
+
+test('a title or question containing markup is text, not markup', () => {
+    const { ctx } = setup();
+    const nasty = '<img src=x onerror=alert(1)>';
+    const f = form();
+    f.questions[0].prompt = nasty;
+    const card = ctx.renderPoll(f);
+
+    assert.equal(card.querySelector('.poll-q-title').textContent, `1. ${nasty}`);
+    assert.equal(card.querySelector('.poll-q-title').innerHTML, '');
+});
+
+test('deleting a form says whose answers go with it', async () => {
+    let asked = null;
+    const { ctx } = setup(async () => ({ ok: true, json: async () => ({ polls: [] }) }));
+    ctx.askConfirm = async opts => { asked = opts; return false; };
+
+    await ctx.deletePoll(form({ voters: 4 }), { disabled: false });
+    assert.match(asked.body, /4 respondents' answers/);
 });

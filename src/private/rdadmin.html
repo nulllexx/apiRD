@@ -1826,6 +1826,41 @@
         .poll-option-row button { margin: 0; flex: none; }
         .poll-add { margin-top: 2px; }
 
+        /* ------------------------------------------------- form questions */
+
+        #pollFormFields[hidden], #pollSingleFields[hidden] { display: none; }
+
+        .poll-question {
+            border: 1px solid var(--line-soft) !important;
+            border-radius: var(--radius);
+            padding: 14px 16px;
+            margin-bottom: 12px;
+            background: var(--bg-raised) !important;
+        }
+        .poll-question-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+        .poll-question-head strong { font-size: 0.85rem; color: var(--text) !important; }
+        .poll-question-head button { margin: 0; }
+        .poll-question .form-control { margin-bottom: 10px; }
+        .poll-question-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; margin-bottom: 12px; }
+        .poll-question-settings select.form-control { width: auto; margin: 0; padding: 7px 10px; font-size: 0.85rem; }
+        .poll-question-dates { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+        .poll-question-dates label { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--text-muted) !important; }
+        .poll-question-dates .form-control { margin: 0; width: auto; }
+        .poll-question [hidden] { display: none; }
+
+        /* A form's results: one block per question, each with its own bars. */
+        .poll-q-result { margin-top: 16px; }
+        .poll-q-result + .poll-q-result { padding-top: 14px; border-top: 1px dashed var(--line-soft) !important; }
+        .poll-q-title { margin: 0; font-size: 0.9rem; font-weight: 600; color: var(--text) !important; }
+        .poll-q-meta { font-size: 0.75rem; color: var(--text-muted) !important; margin-top: 2px; }
+        .poll-q-result .poll-bars { margin-top: 10px; }
+
         /* ------------------------------------------------ exclusion picker */
 
         .poll-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
@@ -1989,6 +2024,7 @@
             .poll-foot { flex-direction: column; align-items: stretch; }
             .poll-foot button { width: 100%; }
             .poll-audiences { flex-direction: column; gap: 10px; }
+            .poll-question-settings, .poll-question-dates { flex-direction: column; align-items: stretch; }
             .poll-pager { flex-wrap: wrap; }
             .poll-actions, .poll-extend { flex-direction: column; align-items: stretch; }
             .poll-extend select.form-control { width: 100%; }
@@ -2809,7 +2845,15 @@
             <h2 class="card-title">Create a poll</h2>
             <form id="pollCreateForm" autocomplete="off">
                 <div class="form-group">
-                    <label for="pollTitle">Question</label>
+                    <label>Type</label>
+                    <div class="poll-audiences">
+                        <label class="poll-check"><input type="radio" name="pollKind" class="pollKind" value="poll" checked><span>Single question</span></label>
+                        <label class="poll-check"><input type="radio" name="pollKind" class="pollKind" value="form"><span>Form &mdash; several questions, including dates</span></label>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="pollTitle" id="pollTitleLabel">Question</label>
                     <input type="text" id="pollTitle" class="form-control" maxlength="255"
                            placeholder="What should we build at spawn?" required>
                 </div>
@@ -2830,21 +2874,32 @@
                     </select>
                 </div>
 
-                <div class="form-group">
-                    <label>Options</label>
-                    <div id="pollOptions"><!-- option rows inserted by JS --></div>
-                    <button type="button" id="pollAddOption" class="btn btn-outline poll-add">
-                        <i class="fas fa-plus"></i> Add option
-                    </button>
-                    <p class="poll-note" id="pollOptionCount"></p>
+                <div id="pollSingleFields">
+                    <div class="form-group">
+                        <label>Options</label>
+                        <div id="pollOptions"><!-- option rows inserted by JS --></div>
+                        <button type="button" id="pollAddOption" class="btn btn-outline poll-add">
+                            <i class="fas fa-plus"></i> Add option
+                        </button>
+                        <p class="poll-note" id="pollOptionCount"></p>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="poll-check">
+                            <input type="checkbox" id="pollAllowMultiple">
+                            <span>Allow selecting multiple answers</span>
+                        </label>
+                        <p class="poll-note">With this on, percentages are the share of voters who picked each option, so they can add up to more than 100%.</p>
+                    </div>
                 </div>
 
-                <div class="form-group">
-                    <label class="poll-check">
-                        <input type="checkbox" id="pollAllowMultiple">
-                        <span>Allow selecting multiple answers</span>
-                    </label>
-                    <p class="poll-note">With this on, percentages are the share of voters who picked each option, so they can add up to more than 100%.</p>
+                <div id="pollFormFields" class="form-group" hidden>
+                    <label>Questions</label>
+                    <div id="pollQuestions"><!-- question cards inserted by JS --></div>
+                    <button type="button" id="pollAddQuestion" class="btn btn-outline poll-add">
+                        <i class="fas fa-plus"></i> Add question
+                    </button>
+                    <p class="poll-note" id="pollQuestionCount"></p>
                 </div>
 
                 <div class="form-group">
@@ -8028,7 +8083,9 @@
 
     /* ------------------------------------------------------ the option rows */
 
-    function pollOptionRow(value = '') {
+    /* `onRemove` re-checks whichever list the row is in: the poll's own
+       options by default, or one form question's. */
+    function pollOptionRow(value = '', onRemove = syncPollOptions) {
         const row = document.createElement('div');
         row.className = 'poll-option-row';
 
@@ -8048,7 +8105,7 @@
         remove.innerHTML = '<i class="fas fa-times"></i>';
         remove.addEventListener('click', () => {
             row.remove();
-            syncPollOptions();
+            onRemove();
         });
         row.appendChild(remove);
 
@@ -8086,6 +8143,323 @@
         list.innerHTML = '';
         for (let i = 0; i < POLL_MIN_OPTIONS; i++) list.appendChild(pollOptionRow());
         syncPollOptions();
+    }
+
+    /* ------------------------------------------------ the form questions */
+
+    /* Match MIN_QUESTIONS, MAX_QUESTIONS and MAX_DATE_SPAN_DAYS in polls.rs. */
+    const POLL_MIN_QUESTIONS = 1;
+    const POLL_MAX_QUESTIONS = 10;
+    const POLL_MAX_DATE_SPAN = 366;
+
+    /* Today, or some days from it, as the YYYY-MM-DD a date input holds. Read
+       in local time on purpose: "today" means the admin's today. */
+    function pollLocalDate(offsetDays = 0) {
+        const at = new Date();
+        at.setDate(at.getDate() + offsetDays);
+        const pad = n => String(n).padStart(2, '0');
+        return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+    }
+
+    /* A YYYY-MM-DD as a UTC midnight timestamp, or NaN. Dates carry no time
+       zone, so they are always read and drawn in UTC: anything else shows
+       the 5th as the 4th to everyone west of Greenwich. */
+    function pollDayValue(iso) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+        return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;
+    }
+
+    /* Days in a window, both ends included -- the same count the server caps. */
+    function pollDateSpan(min, max) {
+        return Math.round((pollDayValue(max) - pollDayValue(min)) / 86400000) + 1;
+    }
+
+    /* "Sat, 5 Dec 2026". */
+    function pollDay(iso) {
+        const value = pollDayValue(iso);
+        if (!isFinite(value)) return iso || '';
+        return new Date(value).toLocaleDateString(undefined, {
+            weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC'
+        });
+    }
+
+    function pollQuestionCard() {
+        const card = document.createElement('div');
+        card.className = 'poll-question';
+
+        const head = document.createElement('div');
+        head.className = 'poll-question-head';
+        const number = document.createElement('strong');
+        number.className = 'poll-question-number';
+        head.appendChild(number);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'btn btn-danger poll-question-remove';
+        remove.title = 'Remove this question';
+        remove.setAttribute('aria-label', 'Remove this question');
+        remove.innerHTML = '<i class="fas fa-times"></i>';
+        remove.addEventListener('click', () => {
+            card.remove();
+            syncPollQuestions();
+        });
+        head.appendChild(remove);
+        card.appendChild(head);
+
+        const prompt = document.createElement('input');
+        prompt.type = 'text';
+        prompt.className = 'form-control poll-question-prompt';
+        prompt.maxLength = 255;
+        prompt.placeholder = 'What do you want to ask?';
+        card.appendChild(prompt);
+
+        const settings = document.createElement('div');
+        settings.className = 'poll-question-settings';
+
+        const kind = document.createElement('select');
+        kind.className = 'form-control poll-question-kind';
+        kind.setAttribute('aria-label', 'What sort of answer this question takes');
+        [['choice', 'Pick from options'], ['date', 'Pick a date']].forEach(([value, label]) => {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            kind.appendChild(option);
+        });
+        kind.value = 'choice';
+        kind.addEventListener('change', () => syncPollQuestion(card));
+        settings.appendChild(kind);
+
+        const check = (cls, text, checked) => {
+            const label = document.createElement('label');
+            label.className = 'poll-check';
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.className = cls;
+            box.checked = checked;
+            label.appendChild(box);
+            const span = document.createElement('span');
+            span.className = `${cls}-label`;
+            span.textContent = text;
+            label.appendChild(span);
+            settings.appendChild(label);
+        };
+        check('poll-question-required', 'Required', true);
+        check('poll-question-multiple', 'Allow multiple answers', false);
+        card.appendChild(settings);
+
+        // Options, for a choice question.
+        const choices = document.createElement('div');
+        choices.className = 'poll-question-choices';
+        const rows = document.createElement('div');
+        rows.className = 'poll-question-options';
+        const resync = () => syncPollQuestion(card);
+        for (let i = 0; i < POLL_MIN_OPTIONS; i++) rows.appendChild(pollOptionRow('', resync));
+        choices.appendChild(rows);
+        const addOption = document.createElement('button');
+        addOption.type = 'button';
+        addOption.className = 'btn btn-outline poll-add poll-question-add-option';
+        addOption.innerHTML = '<i class="fas fa-plus"></i> Add option';
+        addOption.addEventListener('click', () => {
+            if (rows.querySelectorAll('.poll-option-row').length >= POLL_MAX_OPTIONS) return;
+            const row = pollOptionRow('', resync);
+            rows.appendChild(row);
+            syncPollQuestion(card);
+            const input = row.querySelector('.poll-option');
+            if (input) input.focus();
+        });
+        choices.appendChild(addOption);
+        card.appendChild(choices);
+
+        // The window, for a date question. Starts as the next month, which is
+        // the usual shape of "when should we do this?".
+        const dates = document.createElement('div');
+        dates.className = 'poll-question-dates';
+        const bound = (cls, text, value) => {
+            const label = document.createElement('label');
+            label.appendChild(document.createTextNode(text));
+            const input = document.createElement('input');
+            input.type = 'date';
+            input.className = `form-control ${cls}`;
+            input.value = value;
+            input.addEventListener('input', resync);
+            input.addEventListener('change', resync);
+            label.appendChild(input);
+            dates.appendChild(label);
+        };
+        bound('poll-question-min', 'Earliest date', pollLocalDate(0));
+        bound('poll-question-max', 'Latest date', pollLocalDate(30));
+        card.appendChild(dates);
+
+        const note = document.createElement('p');
+        note.className = 'poll-note poll-question-note';
+        card.appendChild(note);
+
+        syncPollQuestion(card);
+        return card;
+    }
+
+    /* Shows the half of a question card its kind uses, and keeps its limits
+       visible: the option count, or what the date window allows. */
+    function syncPollQuestion(card) {
+        const isDate = card.querySelector('.poll-question-kind').value === 'date';
+        card.querySelector('.poll-question-choices').hidden = isDate;
+        card.querySelector('.poll-question-dates').hidden = !isDate;
+        card.querySelector('.poll-question-multiple-label').textContent =
+            isDate ? 'Allow picking several dates' : 'Allow multiple answers';
+
+        const rows = card.querySelectorAll('.poll-question-options .poll-option-row');
+        rows.forEach(row => {
+            const btn = row.querySelector('.poll-option-remove');
+            if (btn) btn.disabled = rows.length <= POLL_MIN_OPTIONS;
+        });
+        card.querySelector('.poll-question-add-option').disabled = rows.length >= POLL_MAX_OPTIONS;
+
+        const note = card.querySelector('.poll-question-note');
+        note.className = 'poll-note poll-question-note';
+
+        if (!isDate) {
+            note.textContent = rows.length >= POLL_MAX_OPTIONS
+                ? `${POLL_MAX_OPTIONS} options is the maximum.`
+                : `${rows.length} of ${POLL_MAX_OPTIONS} options.`;
+            return;
+        }
+
+        const min = card.querySelector('.poll-question-min');
+        const max = card.querySelector('.poll-question-max');
+        // The browser's own picker then refuses an inverted window.
+        max.min = min.value;
+        min.max = max.value;
+
+        const span = pollDateSpan(min.value, max.value);
+        if (!min.value || !max.value) {
+            note.classList.add('warn');
+            note.textContent = 'Set both the earliest and the latest date people can pick.';
+        } else if (!isFinite(span) || span < 1) {
+            note.classList.add('warn');
+            note.textContent = 'The latest date is before the earliest.';
+        } else if (span > POLL_MAX_DATE_SPAN) {
+            note.classList.add('warn');
+            note.textContent = `The range can span at most ${POLL_MAX_DATE_SPAN} days; this is ${span}.`;
+        } else {
+            note.textContent = `Voters can pick any day from ${pollDay(min.value)} to ${pollDay(max.value)}` +
+                ` (${span} ${span === 1 ? 'day' : 'days'}).`;
+        }
+    }
+
+    function syncPollQuestions() {
+        const list = document.getElementById('pollQuestions');
+        if (!list) return;
+        const cards = list.querySelectorAll('.poll-question');
+
+        cards.forEach((card, i) => {
+            card.querySelector('.poll-question-number').textContent = `Question ${i + 1}`;
+            card.querySelector('.poll-question-remove').disabled = cards.length <= POLL_MIN_QUESTIONS;
+        });
+
+        const add = document.getElementById('pollAddQuestion');
+        if (add) add.disabled = cards.length >= POLL_MAX_QUESTIONS;
+        const note = document.getElementById('pollQuestionCount');
+        if (note) {
+            note.textContent = cards.length >= POLL_MAX_QUESTIONS
+                ? `${POLL_MAX_QUESTIONS} questions is the maximum.`
+                : `${cards.length} of ${POLL_MAX_QUESTIONS} questions.`;
+        }
+    }
+
+    function addPollQuestion() {
+        const list = document.getElementById('pollQuestions');
+        if (!list || list.querySelectorAll('.poll-question').length >= POLL_MAX_QUESTIONS) return null;
+        const card = pollQuestionCard();
+        list.appendChild(card);
+        syncPollQuestions();
+        return card;
+    }
+
+    function resetPollQuestions() {
+        const list = document.getElementById('pollQuestions');
+        if (!list) return;
+        list.innerHTML = '';
+        addPollQuestion();
+    }
+
+    function pollKind() {
+        const box = document.querySelector('.pollKind:checked');
+        return box && box.value === 'form' ? 'form' : 'poll';
+    }
+
+    /* Swaps the single question's fields for the question builder, and the
+       wording around them, so the form never shows controls that would be
+       ignored. */
+    function syncPollKind() {
+        const form = pollKind() === 'form';
+        const single = document.getElementById('pollSingleFields');
+        const fields = document.getElementById('pollFormFields');
+        const label = document.getElementById('pollTitleLabel');
+        const title = document.getElementById('pollTitle');
+        const button = document.getElementById('pollCreateBtn');
+
+        if (single) single.hidden = form;
+        if (fields) fields.hidden = !form;
+        if (label) label.textContent = form ? 'Title' : 'Question';
+        if (title) title.placeholder = form ? 'Season 9 launch planning' : 'What should we build at spawn?';
+        if (button) button.textContent = form ? 'Open form' : 'Open poll';
+
+        const list = document.getElementById('pollQuestions');
+        if (form && list && !list.querySelector('.poll-question')) resetPollQuestions();
+    }
+
+    /* The questions as the API takes them. */
+    function collectPollQuestions() {
+        return Array.from(document.querySelectorAll('#pollQuestions .poll-question')).map(card => {
+            const kind = card.querySelector('.poll-question-kind').value;
+            const question = {
+                kind,
+                prompt: card.querySelector('.poll-question-prompt').value.trim(),
+                required: card.querySelector('.poll-question-required').checked,
+                allowMultiple: card.querySelector('.poll-question-multiple').checked,
+            };
+            if (kind === 'date') {
+                question.minDate = card.querySelector('.poll-question-min').value;
+                question.maxDate = card.querySelector('.poll-question-max').value;
+            } else {
+                question.options = Array.from(
+                    card.querySelectorAll('.poll-question-options .poll-option')
+                ).map(input => input.value.trim());
+            }
+            return question;
+        });
+    }
+
+    /* The ordinary mistakes, caught without a round trip. Returns what to tell
+       the admin, or null. The server re-checks all of it. */
+    function checkPollQuestions(questions) {
+        if (questions.length < POLL_MIN_QUESTIONS) return 'Add at least one question.';
+
+        const prompts = new Set();
+        for (let i = 0; i < questions.length; i++) {
+            const q = questions[i];
+            const n = i + 1;
+
+            if (!q.prompt) return `Question ${n} is blank.`;
+            const key = q.prompt.toLowerCase();
+            if (prompts.has(key)) return `Question ${n} repeats an earlier question.`;
+            prompts.add(key);
+
+            if (q.kind === 'date') {
+                if (!q.minDate || !q.maxDate) return `Question ${n} needs an earliest and a latest date.`;
+                const span = pollDateSpan(q.minDate, q.maxDate);
+                if (!isFinite(span) || span < 1) return `Question ${n}: the latest date is before the earliest.`;
+                if (span > POLL_MAX_DATE_SPAN) return `Question ${n}: the date range can span at most ${POLL_MAX_DATE_SPAN} days.`;
+            } else {
+                if (q.options.some(option => !option)) return `Question ${n}: fill in every option, or remove the blank ones.`;
+                if (q.options.length < POLL_MIN_OPTIONS) return `Question ${n} needs at least ${POLL_MIN_OPTIONS} options.`;
+                const seen = new Set();
+                for (const option of q.options) {
+                    if (seen.has(option.toLowerCase())) return `Question ${n}: two options both say "${option}".`;
+                    seen.add(option.toLowerCase());
+                }
+            }
+        }
+        return null;
     }
 
     /* ------------------------------------------------- the exclusion picker */
@@ -8229,7 +8603,96 @@
        instead of repainting them in place. Keyed by option id. */
     const pollBarWidths = new Map();
 
+    /* One result bar. `key` identifies it across refreshes, so the bar can
+       slide from its previous width. */
+    function pollBarRow(key, labelText, votes, percent, leading) {
+        const row = document.createElement('div');
+        row.className = leading ? 'poll-bar-row leading' : 'poll-bar-row';
+
+        const label = document.createElement('div');
+        label.className = 'poll-bar-label';
+
+        const name = document.createElement('span');
+        name.className = 'poll-bar-name';
+        name.textContent = labelText;
+        label.appendChild(name);
+
+        const count = document.createElement('span');
+        count.className = 'poll-bar-count';
+        count.textContent = `${percent}%  (${votes})`;
+        label.appendChild(count);
+
+        row.appendChild(label);
+
+        const track = document.createElement('div');
+        track.className = 'poll-bar-track';
+
+        const fill = document.createElement('span');
+        fill.className = 'poll-bar-fill';
+        // Start from where this bar was, then move: the transition needs
+        // two different values in two different frames to run at all.
+        const previous = pollBarWidths.get(key) || 0;
+        fill.style.width = `${previous}%`;
+        requestAnimationFrame(() => { fill.style.width = `${percent}%`; });
+        pollBarWidths.set(key, percent);
+
+        track.appendChild(fill);
+        row.appendChild(track);
+        return row;
+    }
+
+    /* One form question's results: its own heading, its own bars, and how
+       many answered it -- which is its denominator, not the form's. */
+    function renderPollQuestion(question, index) {
+        const block = document.createElement('div');
+        block.className = 'poll-q-result';
+
+        const title = document.createElement('h4');
+        title.className = 'poll-q-title';
+        title.textContent = `${index + 1}. ${question.prompt}`;
+        block.appendChild(title);
+
+        const isDate = question.kind === 'date';
+        const parts = [];
+        if (isDate) {
+            parts.push(`${question.allowMultiple ? 'Several dates' : 'One date'}, ${pollDay(question.minDate)} – ${pollDay(question.maxDate)}`);
+        } else {
+            parts.push(question.allowMultiple ? 'Several answers' : 'One answer');
+        }
+        parts.push(`${question.answered} answered`);
+        if (!question.required) parts.push('optional');
+
+        const meta = document.createElement('div');
+        meta.className = 'poll-q-meta';
+        meta.textContent = parts.join(' · ');
+        block.appendChild(meta);
+
+        const bars = document.createElement('div');
+        bars.className = 'poll-bars';
+
+        if (isDate) {
+            const dates = question.dates || [];
+            if (!dates.length) {
+                const empty = document.createElement('p');
+                empty.className = 'poll-empty';
+                empty.textContent = 'No dates picked yet.';
+                bars.appendChild(empty);
+            }
+            dates.forEach(d => bars.appendChild(
+                pollBarRow(`q${question.id}:${d.date}`, pollDay(d.date), d.votes, d.percent, d.leading)
+            ));
+        } else {
+            (question.options || []).forEach(o => bars.appendChild(
+                pollBarRow(o.id, o.label, o.votes, o.percent, o.leading)
+            ));
+        }
+
+        block.appendChild(bars);
+        return block;
+    }
+
     function renderPoll(poll) {
+        const isForm = poll.kind === 'form';
         const card = document.createElement('div');
         card.className = 'poll-card';
 
@@ -8265,46 +8728,18 @@
             card.appendChild(desc);
         }
 
-        const bars = document.createElement('div');
-        bars.className = 'poll-bars';
-
-        (poll.options || []).forEach(option => {
-            const row = document.createElement('div');
-            row.className = option.leading ? 'poll-bar-row leading' : 'poll-bar-row';
-
-            const label = document.createElement('div');
-            label.className = 'poll-bar-label';
-
-            const name = document.createElement('span');
-            name.className = 'poll-bar-name';
-            name.textContent = option.label;
-            label.appendChild(name);
-
-            const count = document.createElement('span');
-            count.className = 'poll-bar-count';
-            count.textContent = `${option.percent}%  (${option.votes})`;
-            label.appendChild(count);
-
-            row.appendChild(label);
-
-            const track = document.createElement('div');
-            track.className = 'poll-bar-track';
-
-            const fill = document.createElement('span');
-            fill.className = 'poll-bar-fill';
-            // Start from where this bar was, then move: the transition needs
-            // two different values in two different frames to run at all.
-            const previous = pollBarWidths.get(option.id) || 0;
-            fill.style.width = `${previous}%`;
-            requestAnimationFrame(() => { fill.style.width = `${option.percent}%`; });
-            pollBarWidths.set(option.id, option.percent);
-
-            track.appendChild(fill);
-            row.appendChild(track);
-            bars.appendChild(row);
-        });
-
-        card.appendChild(bars);
+        if (isForm) {
+            (poll.questions || []).forEach((question, i) => {
+                card.appendChild(renderPollQuestion(question, i));
+            });
+        } else {
+            const bars = document.createElement('div');
+            bars.className = 'poll-bars';
+            (poll.options || []).forEach(option => bars.appendChild(
+                pollBarRow(option.id, option.label, option.votes, option.percent, option.leading)
+            ));
+            card.appendChild(bars);
+        }
 
         const foot = document.createElement('div');
         foot.className = 'poll-foot';
@@ -8312,10 +8747,15 @@
         const meta = document.createElement('div');
         meta.className = 'poll-meta';
 
+        const noun = isForm ? 'respondent' : 'voter';
         const parts = [
-            `${poll.voters} ${poll.voters === 1 ? 'voter' : 'voters'}`,
+            `${poll.voters} ${poll.voters === 1 ? noun : noun + 's'}`,
             (poll.audienceLabels || []).join(', ') || 'nobody',
         ];
+        if (isForm) {
+            const n = (poll.questions || []).length;
+            parts.unshift(`Form · ${n} ${n === 1 ? 'question' : 'questions'}`);
+        }
         if (poll.excludedCount > 0) {
             parts.push(`${poll.excludedCount} excluded`);
         }
@@ -8324,6 +8764,9 @@
         const notes = [];
         if (poll.allowMultiple) {
             notes.push('Multiple answers allowed, so percentages are of voters and can exceed 100%.');
+        }
+        if (isForm) {
+            notes.push('Each question\'s percentages are of the people who answered it.');
         }
         // Anonymity is not a promise a result this small can keep, and saying
         // so is better than implying otherwise.
@@ -8473,7 +8916,9 @@
     }
 
     async function deletePoll(poll, button) {
-        const votes = poll.voters === 1 ? '1 voter\'s answer' : `${poll.voters} voters' answers`;
+        const votes = poll.kind === 'form'
+            ? (poll.voters === 1 ? '1 respondent\'s answers' : `${poll.voters} respondents' answers`)
+            : (poll.voters === 1 ? '1 voter\'s answer' : `${poll.voters} voters' answers`);
         const ok = await askConfirm({
             title: 'Delete this poll?',
             body: `"${poll.title}" and its results will be removed for good, ` +
@@ -8578,28 +9023,49 @@
     async function submitPoll(event) {
         event.preventDefault();
 
+        const kind = pollKind();
+        const isForm = kind === 'form';
         const button = document.getElementById('pollCreateBtn');
         const title = document.getElementById('pollTitle').value.trim();
         const description = document.getElementById('pollDescription').value.trim();
         const duration = document.getElementById('pollDuration').value;
-        const allowMultiple = document.getElementById('pollAllowMultiple').checked;
-
-        const inputs = Array.from(document.querySelectorAll('#pollOptions .poll-option'));
-        const options = inputs.map(input => input.value.trim());
         const audiences = Array.from(document.querySelectorAll('.pollAudience:checked'))
             .map(box => box.value);
 
+        const payload = {
+            kind,
+            title,
+            description: description || null,
+            duration,
+            audiences,
+            exclusions: pollExclusions
+        };
+
         // Checked here as well as on the server so the ordinary mistake is
         // caught without a round trip. The server stays the authority.
-        if (!title) return pollAlert('Give the poll a question.', 'error');
-        if (options.some(option => !option)) return pollAlert('Fill in every option, or remove the blank ones.', 'error');
-        if (options.length < POLL_MIN_OPTIONS) return pollAlert(`A poll needs at least ${POLL_MIN_OPTIONS} options.`, 'error');
+        if (!title) return pollAlert(isForm ? 'Give the form a title.' : 'Give the poll a question.', 'error');
 
-        const seen = new Set();
-        for (const option of options) {
-            const key = option.toLowerCase();
-            if (seen.has(key)) return pollAlert(`Two options both say "${option}".`, 'error');
-            seen.add(key);
+        if (isForm) {
+            const questions = collectPollQuestions();
+            const problem = checkPollQuestions(questions);
+            if (problem) return pollAlert(problem, 'error');
+            payload.questions = questions;
+        } else {
+            const inputs = Array.from(document.querySelectorAll('#pollOptions .poll-option'));
+            const options = inputs.map(input => input.value.trim());
+
+            if (options.some(option => !option)) return pollAlert('Fill in every option, or remove the blank ones.', 'error');
+            if (options.length < POLL_MIN_OPTIONS) return pollAlert(`A poll needs at least ${POLL_MIN_OPTIONS} options.`, 'error');
+
+            const seen = new Set();
+            for (const option of options) {
+                const key = option.toLowerCase();
+                if (seen.has(key)) return pollAlert(`Two options both say "${option}".`, 'error');
+                seen.add(key);
+            }
+
+            payload.allowMultiple = document.getElementById('pollAllowMultiple').checked;
+            payload.options = options;
         }
 
         if (!audiences.length) return pollAlert('Choose who can vote.', 'error');
@@ -8610,30 +9076,24 @@
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 credentials: 'include',
-                body: JSON.stringify({
-                    title,
-                    description: description || null,
-                    duration,
-                    allowMultiple,
-                    options,
-                    audiences,
-                    exclusions: pollExclusions
-                })
+                body: JSON.stringify(payload)
             });
             const data = await response.json().catch(() => ({}));
             if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
 
-            pollAlert('Poll opened.');
+            pollAlert(isForm ? 'Form opened.' : 'Poll opened.');
             document.getElementById('pollCreateForm').reset();
             pollExclusions = [];
             renderPollChips();
             resetPollOptions();
+            resetPollQuestions();
+            syncPollKind();
             syncPollAudienceNote();
 
             pollPage.live = 1;
             loadPolls('live');
         } catch (err) {
-            pollAlert(err.message || 'Could not open the poll', 'error');
+            pollAlert(err.message || (isForm ? 'Could not open the form' : 'Could not open the poll'), 'error');
         } finally {
             button.disabled = false;
         }
@@ -8681,8 +9141,23 @@
         pollsInited = true;
 
         resetPollOptions();
+        resetPollQuestions();
+        syncPollKind();
         renderPollChips();
         syncPollAudienceNote();
+
+        document.querySelectorAll('.pollKind').forEach(box => {
+            box.addEventListener('change', syncPollKind);
+        });
+
+        const addQuestion = document.getElementById('pollAddQuestion');
+        if (addQuestion) {
+            addQuestion.addEventListener('click', () => {
+                const card = addPollQuestion();
+                const prompt = card && card.querySelector('.poll-question-prompt');
+                if (prompt) prompt.focus();
+            });
+        }
 
         const addBtn = document.getElementById('pollAddOption');
         if (addBtn) {

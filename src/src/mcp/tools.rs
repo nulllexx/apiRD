@@ -190,7 +190,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "list_polls",
         title: "Polls",
-        description: "Polls with their options and results. \"live\" are open now, soonest-closing first; \"past\" have ended.",
+        description: "Polls and forms with their results: a poll's options, or a form's questions with their options or picked dates (each question's percentages are of those who answered it). \"live\" are open now, soonest-closing first; \"past\" have ended.",
         permission: Some(Permission::PollsManage),
         schema: polls_schema,
     },

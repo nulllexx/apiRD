@@ -17,6 +17,7 @@ pub async fn create_pool(config: &AppConfig) -> Result<MySqlPool, sqlx::Error> {
 pub async fn init_database(pool: &MySqlPool) -> Result<(), sqlx::Error> {
     setup_database(pool).await?;
     fix_database_schema(pool).await?;
+    migrate_polls(pool).await?;
     create_api_keys_table(pool).await?;
     seed_components(pool).await?;
     seed_history_wiki(pool).await?;
@@ -157,7 +158,7 @@ async fn setup_database(pool: &MySqlPool) -> Result<(), sqlx::Error> {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"#,
         // ------------------------------------------------------------- polls
         //
-        // Five tables, and they must be created in this order: the vec runs in
+        // Seven tables, and they must be created in this order: the vec runs in
         // sequence and each foreign key needs its parent to exist already.
         //
         // Whether a poll is live is never stored, only computed:
@@ -178,18 +179,45 @@ async fn setup_database(pool: &MySqlPool) -> Result<(), sqlx::Error> {
             description TEXT NULL,
             duration VARCHAR(16) NOT NULL,
             allow_multiple BOOLEAN NOT NULL DEFAULT FALSE,
+            -- 'poll' or 'form' (crate::polls::Kind). Older installs gain it in
+            -- migrate_polls, defaulting every existing poll to 'poll'.
+            kind VARCHAR(16) NOT NULL DEFAULT 'poll',
             created_at DATETIME(3) NOT NULL,
             created_by VARCHAR(255) NOT NULL,
             closes_at DATETIME(3) NULL,
             ended_at DATETIME(3) NULL,
             INDEX idx_polls_open (ended_at, closes_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"#,
-        r#"CREATE TABLE IF NOT EXISTS poll_options (
+        // A form's questions. Created before poll_options because an option
+        // on a form points at the question it answers.
+        //
+        // `min_date` and `max_date` are the window a date question accepts,
+        // and are NULL on a choice question. `kind` holds a string a Rust enum
+        // produces (crate::polls::QuestionKind), pinned by a test.
+        r#"CREATE TABLE IF NOT EXISTS poll_questions (
             id BIGINT AUTO_INCREMENT PRIMARY KEY,
             poll_id BIGINT NOT NULL,
             position INT NOT NULL,
+            kind VARCHAR(16) NOT NULL,
+            prompt VARCHAR(255) NOT NULL,
+            is_required BOOLEAN NOT NULL DEFAULT TRUE,
+            allow_multiple BOOLEAN NOT NULL DEFAULT FALSE,
+            min_date DATE NULL,
+            max_date DATE NULL,
+            FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE,
+            INDEX idx_poll_questions_poll (poll_id, position)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"#,
+        // `question_id` is NULL for a single poll's options and names the
+        // question on a form. Older installs gain it in migrate_polls.
+        r#"CREATE TABLE IF NOT EXISTS poll_options (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            poll_id BIGINT NOT NULL,
+            question_id BIGINT NULL,
+            position INT NOT NULL,
             label VARCHAR(255) NOT NULL,
             FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE,
+            CONSTRAINT fk_poll_options_question
+                FOREIGN KEY (question_id) REFERENCES poll_questions(id) ON DELETE CASCADE,
             INDEX idx_poll_options_poll (poll_id, position)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"#,
         // One row per ticked audience checkbox. `audience` holds a string a
@@ -226,6 +254,26 @@ async fn setup_database(pool: &MySqlPool) -> Result<(), sqlx::Error> {
             FOREIGN KEY (option_id) REFERENCES poll_options(id) ON DELETE CASCADE,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
             INDEX idx_poll_votes_tally (poll_id, option_id)
+        ) ENGINE=InnoDB"#,
+        // A date picked on a form's date question: one row per date, so a
+        // multi-date answer is several rows. Choice answers on a form go in
+        // poll_votes like any other, since their option already says which
+        // question they answer.
+        //
+        // The same rules as poll_votes, for the same reasons: user_id exists
+        // only so the answer can be found to be replaced, nothing discloses
+        // it, and there is no timestamp. No CHARSET clause either, so user_id
+        // matches users.id's collation and the foreign key can be made.
+        r#"CREATE TABLE IF NOT EXISTS poll_date_answers (
+            poll_id BIGINT NOT NULL,
+            question_id BIGINT NOT NULL,
+            user_id VARCHAR(255) NOT NULL,
+            answer_date DATE NOT NULL,
+            PRIMARY KEY (question_id, user_id, answer_date),
+            FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE,
+            FOREIGN KEY (question_id) REFERENCES poll_questions(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            INDEX idx_poll_date_answers_voter (poll_id, user_id)
         ) ENGINE=InnoDB"#,
         // ------------------------------------------------------- chat prompt
         //
@@ -394,6 +442,54 @@ async fn create_api_keys_table(pool: &MySqlPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
     log::info!("API keys table created/verified successfully");
+    Ok(())
+}
+
+/// Brings a polls schema from before forms existed up to date.
+///
+/// `CREATE TABLE IF NOT EXISTS` does nothing to a table that is already there,
+/// so the two columns forms added reach older installs here. Both checks read
+/// INFORMATION_SCHEMA first, so running this again is a no-op.
+///
+/// Runs after setup_database, which has by then created poll_questions -- the
+/// table the new foreign key on poll_options points at.
+async fn migrate_polls(pool: &MySqlPool) -> Result<(), sqlx::Error> {
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME IN ('polls', 'poll_options')"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    let has = |table: &str, column: &str| {
+        columns
+            .iter()
+            .any(|(t, c)| t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(column))
+    };
+
+    // Every poll that exists already asks one question, so 'poll' is what
+    // each of them is.
+    if !has("polls", "kind") {
+        log::info!("Adding polls.kind column...");
+        sqlx::query("ALTER TABLE polls ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT 'poll'")
+            .execute(pool)
+            .await?;
+        log::info!("Column polls.kind added successfully");
+    }
+
+    if !has("poll_options", "question_id") {
+        log::info!("Adding poll_options.question_id column...");
+        sqlx::query(
+            "ALTER TABLE poll_options
+               ADD COLUMN question_id BIGINT NULL AFTER poll_id,
+               ADD CONSTRAINT fk_poll_options_question
+                   FOREIGN KEY (question_id) REFERENCES poll_questions(id) ON DELETE CASCADE",
+        )
+        .execute(pool)
+        .await?;
+        log::info!("Column poll_options.question_id added successfully");
+    }
+
     Ok(())
 }
 

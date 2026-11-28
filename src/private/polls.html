@@ -476,6 +476,101 @@ h1 {
         90deg, transparent 0 13px, rgba(0, 0, 0, 0.22) 13px 14px);
 }
 
+/* ----------------------------------------------------------------- forms */
+
+/* A form is one card holding several questions, each its own fieldset. The
+   seam between them is the only divider, so the card still reads as one
+   thing to answer rather than a stack of polls. */
+.form-q {
+    margin: 0;
+    padding: 16px 0 0;
+    border: 0;
+    border-top: 1px solid var(--seam);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+.form-q:first-of-type { border-top: 0; padding-top: 2px; }
+
+/* A legend normally sits *on* its fieldset's border, which would put the
+   seam beside the question instead of above it. A floated legend is laid out
+   like any other child, so the seam stays a full-width divider. */
+fieldset.form-q > legend { float: left; width: 100%; }
+
+.form-q-title {
+    margin: 0;
+    padding: 0;
+    font-family: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 1.02rem;
+    letter-spacing: -0.01em;
+    color: var(--text);
+}
+
+.tag {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-faint);
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 0.64rem;
+    font-weight: 500;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    vertical-align: 2px;
+}
+
+.form-q .hint { margin: -4px 0 0; font-size: 0.8rem; color: var(--text-faint); }
+
+.date-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* The native picker, painted for the dark: `color-scheme` is what turns the
+   browser's own calendar pop-up dark to match. */
+.date-input {
+    font: inherit;
+    font-size: 0.94rem;
+    padding: 9px 12px;
+    border: 1px solid var(--seam-strong);
+    border-radius: var(--r-sm);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text);
+    color-scheme: dark;
+    min-width: 0;
+}
+.date-input:focus-visible { outline: 2px solid var(--flame); outline-offset: 2px; }
+
+.btn-add { padding: 9px 16px; }
+
+.date-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.date-chips:empty { display: none; }
+
+.date-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px 4px 11px;
+    border: 1px solid var(--flame-edge);
+    border-radius: 999px;
+    background: var(--flame-soft);
+    font-size: 0.84rem;
+    color: var(--text);
+}
+.date-chip button {
+    all: unset;
+    cursor: pointer;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    text-align: center;
+    line-height: 18px;
+    color: var(--text-dim);
+}
+.date-chip button:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+.date-chip button:focus-visible { outline: 2px solid var(--flame); outline-offset: 1px; }
+
 /* ---------------------------------------------------------------- footer */
 
 .poll-foot {
@@ -608,6 +703,7 @@ footer.page a:hover { color: var(--flame); border-color: var(--flame-edge); }
     .poll { padding: 18px 16px; }
     .poll-foot { flex-direction: column; align-items: stretch; }
     .poll-foot .btn { width: 100%; }
+    .date-row .date-input { flex: 1; }
     .foot-note { justify-content: center; }
 }
 
@@ -697,6 +793,7 @@ footer.page a:hover { color: var(--flame); border-color: var(--flame-edge); }
      GET  /api/polls?status=live   polls you may answer, with your own answer
      GET  /api/polls?status=past   closed polls you were entitled to answer
      POST /api/polls/{id}/vote     { optionIds: [1] } -- replaces your ballot
+                                   { answers: [...] }  -- the same, for a form
 
    Two requests rather than one: each half has its own ordering (live by how
    soon it closes, past by how recently it finished) and asking separately
@@ -733,6 +830,26 @@ function when(iso) {
     if (isNaN(at.getTime())) return "an unknown date";
     return at.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
+
+/* A form's dates are calendar days, sent as YYYY-MM-DD with no time zone.
+   They are read and drawn in UTC on purpose: parsed as an instant and shown
+   in local time, the 5th turns into the 4th for everyone west of Greenwich. */
+function dayValue(iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+    return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;
+}
+
+/* "Sat, 5 Dec" -- or with the year, for the window a question allows. */
+function day(iso, withYear) {
+    const value = dayValue(iso);
+    if (!isFinite(value)) return iso || "";
+    const opts = { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" };
+    if (withYear) opts.year = "numeric";
+    return new Date(value).toLocaleDateString(undefined, opts);
+}
+
+/* Matches MAX_DATE_PICKS in polls.rs. */
+const MAX_DATE_PICKS = 31;
 
 /* Whether a poll is still taking votes, by the same rule the API applies:
    nothing has ended it, and either it has no closing time or that time is
@@ -795,12 +912,8 @@ function icon(paths, size) {
 
 /* ---------------------------------------------------------------- render */
 
-function renderPoll(poll) {
-    const open = stillOpen(poll);
-    const voted = poll.selected.length > 0;
-    const showResults = voted || !open;
-
-    const card = el("article", "poll");
+/* The status line, question and description every card starts with. */
+function appendHead(card, poll, open) {
     // The id is on the card so the countdown can find its own poll again
     // without counting nodes and hoping the order still matches.
     card.dataset.poll = poll.id;
@@ -825,39 +938,76 @@ function renderPoll(poll) {
     /* --- question --- */
     card.appendChild(el("h3", "poll-title", poll.title));
     if (poll.description) card.appendChild(el("p", "poll-desc", poll.description));
+}
+
+/* Result bars. Each row is { label, votes, percent, mine }; the leader is
+   worked out here, and nothing leads while every row is on zero. */
+function resultList(rows) {
+    const list = el("ul", "results");
+    const best = Math.max.apply(null, rows.map(r => r.votes));
+
+    rows.forEach(r => {
+        const row = el("li", "result" + (best > 0 && r.votes === best ? " leading" : ""));
+
+        const head = el("div", "result-head");
+        const name = el("span", "result-name");
+        name.appendChild(document.createTextNode(r.label));
+        if (r.mine) name.appendChild(el("span", "yours", "Your pick"));
+        head.appendChild(name);
+
+        const num = el("span", "result-num");
+        const pct = el("b", null, r.percent + "%");
+        num.appendChild(pct);
+        num.appendChild(document.createTextNode(" · " + r.votes));
+        head.appendChild(num);
+        row.appendChild(head);
+
+        const track = el("div", "track");
+        const fill = el("span", "fill");
+        track.appendChild(fill);
+        row.appendChild(track);
+
+        // Grow from zero on the next frame, so the result reads as arriving.
+        requestAnimationFrame(() => { fill.style.setProperty("--w", r.percent + "%"); });
+
+        list.appendChild(row);
+    });
+    return list;
+}
+
+/* Why there is no ballot on a poll you may not answer. */
+function lockedNote(poll) {
+    const note = el("div", "locked-note");
+    note.appendChild(icon(["M12 9v4", "M12 17h.01", "M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"], 17));
+    const text = el("span");
+    text.appendChild(el("b", null, poll.audienceLabels.join(" and ") + " only. "));
+    text.appendChild(document.createTextNode(
+        poll.reason === "excluded"
+            ? "You have been excluded from this one. Ask a staff member if you think that's a mistake."
+            : "Results stay hidden until it closes."
+    ));
+    note.appendChild(text);
+    return note;
+}
+
+function renderPoll(poll) {
+    if (poll.kind === "form") return renderForm(poll);
+
+    const open = stillOpen(poll);
+    const voted = poll.selected.length > 0;
+    const showResults = voted || !open;
+
+    const card = el("article", "poll");
+    appendHead(card, poll, open);
 
     /* --- choices, or results --- */
     if (showResults) {
-        const list = el("ul", "results");
-        const best = Math.max.apply(null, poll.options.map(o => o.votes));
-
-        poll.options.forEach(option => {
-            const row = el("li", "result" + (best > 0 && option.votes === best ? " leading" : ""));
-
-            const head = el("div", "result-head");
-            const name = el("span", "result-name");
-            name.appendChild(document.createTextNode(option.label));
-            if (poll.selected.includes(option.id)) name.appendChild(el("span", "yours", "Your pick"));
-            head.appendChild(name);
-
-            const num = el("span", "result-num");
-            const pct = el("b", null, option.percent + "%");
-            num.appendChild(pct);
-            num.appendChild(document.createTextNode(" · " + option.votes));
-            head.appendChild(num);
-            row.appendChild(head);
-
-            const track = el("div", "track");
-            const fill = el("span", "fill");
-            track.appendChild(fill);
-            row.appendChild(track);
-
-            // Grow from zero on the next frame, so the result reads as arriving.
-            requestAnimationFrame(() => { fill.style.setProperty("--w", option.percent + "%"); });
-
-            list.appendChild(row);
-        });
-        card.appendChild(list);
+        card.appendChild(resultList(poll.options.map(option => ({
+            label: option.label,
+            votes: option.votes,
+            percent: option.percent,
+            mine: poll.selected.includes(option.id)
+        }))));
     } else if (poll.canVote) {
         const form = el("fieldset", "choices");
         poll.options.forEach(option => {
@@ -886,17 +1036,7 @@ function renderPoll(poll) {
         // keeps the current leader from steering the vote.
         card.appendChild(el("p", "thin", "Results appear once you have voted."));
     } else {
-        const note = el("div", "locked-note");
-        note.appendChild(icon(["M12 9v4", "M12 17h.01", "M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"], 17));
-        const text = el("span");
-        text.appendChild(el("b", null, poll.audienceLabels.join(" and ") + " only. "));
-        text.appendChild(document.createTextNode(
-            poll.reason === "excluded"
-                ? "You have been excluded from this one. Ask a staff member if you think that's a mistake."
-                : "Results stay hidden until it closes."
-        ));
-        note.appendChild(text);
-        card.appendChild(note);
+        card.appendChild(lockedNote(poll));
     }
 
     /* --- footer --- */
@@ -935,6 +1075,292 @@ function replace(card, poll) {
     const fresh = renderPoll(poll);
     card.replaceWith(fresh);
     return fresh;
+}
+
+/* ----------------------------------------------------------------- forms */
+
+/* A form: several questions answered together and sent as one ballot.
+ *
+ * The same three faces a poll has -- a ballot, its results, or a note saying
+ * it is not yours -- and the same rule that results wait until you answer.
+ * Changing an answer reopens the ballot with what you sent already filled
+ * in: re-entering a whole form from scratch to fix one date would be a good
+ * way to get fewer answers. */
+function renderForm(poll) {
+    const open = stillOpen(poll);
+    const showResults = !open || (poll.responded && !poll.editing);
+
+    const card = el("article", "poll");
+    card.dataset.kind = "form";
+    appendHead(card, poll, open);
+
+    // Dates picked on multi-date questions, by question id. Kept here rather
+    // than read back out of the chips, which are only a picture of it.
+    const picks = new Map();
+
+    if (showResults) {
+        poll.questions.forEach(q => card.appendChild(formResult(q)));
+    } else if (poll.canVote) {
+        poll.questions.forEach(q => card.appendChild(formQuestion(poll, q, card, picks)));
+        card.appendChild(el("p", "thin", "Results appear once you have answered."));
+    } else {
+        card.appendChild(lockedNote(poll));
+    }
+
+    /* --- footer --- */
+    const foot = el("div", "poll-foot");
+
+    if (open && poll.canVote && !showResults) {
+        const send = el("button", "btn btn-vote", poll.editing ? "Save answers" : "Submit answers");
+        send.type = "button";
+        send.addEventListener("click", () => castForm(poll, card, picks));
+        foot.appendChild(send);
+    } else if (open && poll.canVote) {
+        const change = el("button", "btn btn-quiet", "Change my answers");
+        change.type = "button";
+        change.addEventListener("click", () => {
+            poll.editing = true;
+            replace(card, poll);
+        });
+        foot.appendChild(change);
+    } else {
+        foot.appendChild(el("span"));
+    }
+
+    const note = el("span", "foot-note");
+    const n = poll.questions.length;
+    const bits = [
+        n + (n === 1 ? " question" : " questions"),
+        poll.voters + (poll.voters === 1 ? " response" : " responses")
+    ];
+    if (poll.audienceLabels.length && poll.canVote) bits.unshift(poll.audienceLabels.join(" · "));
+    note.textContent = bits.join("  ·  ");
+    foot.appendChild(note);
+
+    card.appendChild(foot);
+    syncFormButton(poll, card, picks);
+    return card;
+}
+
+/* One question's results. Percentages are of the people who answered this
+   question, which the API works out; on an optional one that is fewer than
+   the form's respondents, and the count says so. */
+function formResult(q) {
+    const section = el("section", "form-q");
+    section.dataset.q = q.id;
+
+    const title = el("h4", "form-q-title", q.prompt);
+    if (!q.required) title.appendChild(el("span", "tag", "Optional"));
+    section.appendChild(title);
+
+    const rows = q.kind === "date"
+        ? q.dates.map(d => ({
+            label: day(d.date),
+            votes: d.votes,
+            percent: d.percent,
+            mine: q.selectedDates.includes(d.date)
+        }))
+        : q.options.map(o => ({
+            label: o.label,
+            votes: o.votes,
+            percent: o.percent,
+            mine: q.selected.includes(o.id)
+        }));
+
+    if (rows.length) {
+        section.appendChild(resultList(rows));
+    } else {
+        section.appendChild(el("p", "thin", q.kind === "date" ? "No dates picked yet." : "No answers yet."));
+    }
+
+    section.appendChild(el("p", "thin", q.answered + " answered"));
+    return section;
+}
+
+/* One question's ballot. What you sent before is filled back in when you
+   are changing your answers. */
+function formQuestion(poll, q, card, picks) {
+    const section = el("fieldset", "form-q");
+    section.dataset.q = q.id;
+
+    const legend = el("legend", "form-q-title", q.prompt);
+    if (!q.required) legend.appendChild(el("span", "tag", "Optional"));
+    section.appendChild(legend);
+
+    const changed = () => {
+        // Holds the background refresh off, as a ticked option does: redrawing
+        // would throw away dates that have not been sent yet.
+        card.dataset.dirty = "1";
+        syncFormButton(poll, card, picks);
+    };
+
+    if (q.kind !== "date") {
+        const choices = el("div", "choices");
+        q.options.forEach(option => {
+            const label = el("label", "choice");
+
+            const input = document.createElement("input");
+            input.type = q.allowMultiple ? "checkbox" : "radio";
+            input.name = "poll-" + poll.id + "-q-" + q.id;
+            input.value = option.id;
+            input.checked = !!poll.editing && q.selected.includes(option.id);
+            input.addEventListener("change", changed);
+
+            const pip = el("span", "pip " + (q.allowMultiple ? "square" : "round"));
+            pip.style.setProperty("--tick", TICK);
+
+            label.appendChild(input);
+            label.appendChild(pip);
+            label.appendChild(el("span", "label", option.label));
+            choices.appendChild(label);
+        });
+        section.appendChild(choices);
+        return section;
+    }
+
+    section.appendChild(el("p", "hint",
+        (q.allowMultiple ? "Pick any days from " : "Pick a day from ") +
+        day(q.minDate, true) + " to " + day(q.maxDate, true) + "."));
+
+    const row = el("div", "date-row");
+    const input = document.createElement("input");
+    input.type = "date";
+    input.className = "date-input";
+    // The caps, enforced by the browser's own picker. The server checks
+    // them again; typing past them is still possible in some browsers.
+    input.min = q.minDate;
+    input.max = q.maxDate;
+    input.setAttribute("aria-label", q.prompt);
+    row.appendChild(input);
+    section.appendChild(row);
+
+    if (!q.allowMultiple) {
+        input.value = poll.editing && q.selectedDates.length ? q.selectedDates[0] : "";
+        input.addEventListener("input", changed);
+        input.addEventListener("change", changed);
+        return section;
+    }
+
+    picks.set(q.id, poll.editing ? q.selectedDates.slice() : []);
+    const chips = el("div", "date-chips");
+
+    const draw = () => {
+        chips.innerHTML = "";
+        picks.get(q.id).forEach(date => {
+            const chip = el("span", "date-chip");
+            chip.appendChild(el("span", null, day(date)));
+            const remove = el("button", null, "×");
+            remove.type = "button";
+            remove.setAttribute("aria-label", "Remove " + day(date, true));
+            remove.addEventListener("click", () => {
+                picks.set(q.id, picks.get(q.id).filter(d => d !== date));
+                draw();
+                changed();
+            });
+            chip.appendChild(remove);
+            chips.appendChild(chip);
+        });
+    };
+
+    const add = el("button", "btn btn-quiet btn-add", "Add date");
+    add.type = "button";
+    add.addEventListener("click", () => {
+        const date = input.value;
+        const list = picks.get(q.id);
+        if (!date) return;
+        if (!inWindow(q, date)) {
+            toast("Pick a day from " + day(q.minDate, true) + " to " + day(q.maxDate, true), false);
+            return;
+        }
+        if (list.includes(date)) return;
+        if (list.length >= MAX_DATE_PICKS) {
+            toast("At most " + MAX_DATE_PICKS + " dates", false);
+            return;
+        }
+        list.push(date);
+        list.sort();
+        input.value = "";
+        draw();
+        changed();
+    });
+    row.appendChild(add);
+
+    section.appendChild(chips);
+    draw();
+    return section;
+}
+
+/* YYYY-MM-DD strings sort as the dates they name, so the caps are a plain
+   comparison. */
+function inWindow(q, date) {
+    return isFinite(dayValue(date)) && date >= q.minDate && date <= q.maxDate;
+}
+
+/* Every question's answer as the API takes it, empty where unanswered. */
+function formAnswers(poll, card, picks) {
+    return poll.questions.map(q => {
+        const section = card.querySelector(".form-q[data-q='" + q.id + "']");
+        if (q.kind === "date") {
+            let dates = [];
+            if (q.allowMultiple) {
+                dates = (picks.get(q.id) || []).slice();
+            } else {
+                const input = section && section.querySelector(".date-input");
+                if (input && input.value) dates = [input.value];
+            }
+            return { questionId: q.id, dates: dates.filter(d => inWindow(q, d)) };
+        }
+        const ids = section
+            ? Array.from(section.querySelectorAll("input:checked")).map(i => Number(i.value))
+            : [];
+        return { questionId: q.id, optionIds: ids };
+    });
+}
+
+function isAnswered(a) {
+    return (a.dates || a.optionIds).length > 0;
+}
+
+/* The send button is live once every required question has an answer and
+   something has been answered at all. */
+function syncFormButton(poll, card, picks) {
+    const button = card.querySelector(".btn-vote");
+    if (!button) return;
+    const answers = formAnswers(poll, card, picks);
+    const ready = answers.some(isAnswered) &&
+        poll.questions.every((q, i) => !q.required || isAnswered(answers[i]));
+    button.disabled = !ready;
+}
+
+async function castForm(poll, card, picks) {
+    const answers = formAnswers(poll, card, picks).filter(isAnswered);
+    if (!answers.length) return;
+
+    const button = card.querySelector(".btn-vote");
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = "Sending…";
+
+    try {
+        const response = await fetch("/api/polls/" + poll.id + "/vote", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            body: JSON.stringify({ answers })
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Could not save your answers");
+
+        Object.assign(poll, data, { canVote: data.live, editing: false });
+    } catch (err) {
+        button.disabled = false;
+        button.textContent = label;
+        toast(err.message || "Could not reach the server", false);
+        return;
+    }
+
+    replace(card, poll);
+    toast("Answers saved — you can change them until this closes");
 }
 
 /* ------------------------------------------------------------------ vote */
@@ -1110,7 +1536,9 @@ let sinceRefresh = 0;
    tries again. */
 function refresh() {
     sinceRefresh = 0;
-    if (document.querySelector(".choices input:checked")) return;
+    // A form being filled in is marked dirty: its dates live in inputs and
+    // chips, which a ticked-option check alone would not see.
+    if (document.querySelector(".choices input:checked, .poll[data-dirty]")) return;
     load(true);
 }
 

@@ -5,7 +5,7 @@
 //! functions with no database behind them. `routes::polls` does the SQL and
 //! calls into this.
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 
 /// How many answers a poll may offer.
 ///
@@ -13,6 +13,151 @@ use chrono::NaiveDateTime;
 /// stop being readable and the question probably wants splitting.
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 10;
+
+/// How many questions a form may ask.
+///
+/// One is allowed on purpose: a form holding a single date question is how a
+/// "pick a date" poll is made. Ten for the same reason options stop at ten --
+/// past that, people stop reading and start clicking.
+pub const MIN_QUESTIONS: usize = 1;
+pub const MAX_QUESTIONS: usize = 10;
+
+/// The widest window a date question may offer, counted in days and
+/// including both ends -- so a whole leap year fits exactly.
+pub const MAX_DATE_SPAN_DAYS: i64 = 366;
+
+/// How many dates one person may pick on a multi-date question. A month of
+/// availability, which is what "which days can you make?" usually means.
+pub const MAX_DATE_PICKS: usize = 31;
+
+/// Whether a poll asks one question or is a form of several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// One question, its options on the poll itself. Every poll created before
+    /// forms existed is one of these, which is why it is the column default.
+    Poll,
+    /// Several questions, each with its own options or date window.
+    Form,
+}
+
+impl Kind {
+    /// The spelling stored in `polls.kind`. Pinned by a test for the same
+    /// reason as [`Duration::as_str`].
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Kind::Poll => "poll",
+            Kind::Form => "form",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "poll" => Some(Kind::Poll),
+            "form" => Some(Kind::Form),
+            _ => None,
+        }
+    }
+
+    pub fn allowed() -> &'static str {
+        "poll, form"
+    }
+}
+
+/// What sort of answer a form question takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionKind {
+    /// Pick from a list the admin wrote, exactly like a single poll.
+    Choice,
+    /// Pick a calendar date inside the question's [`DateCap`].
+    Date,
+}
+
+impl QuestionKind {
+    /// The spelling stored in `poll_questions.kind`. Pinned by a test.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QuestionKind::Choice => "choice",
+            QuestionKind::Date => "date",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "choice" => Some(QuestionKind::Choice),
+            "date" => Some(QuestionKind::Date),
+            _ => None,
+        }
+    }
+
+    pub fn allowed() -> &'static str {
+        "choice, date"
+    }
+}
+
+/// The window a date question accepts answers from, both ends included.
+///
+/// Required on every date question rather than optional. An unbounded date
+/// question collects answers scattered across years, the result is a bar per
+/// stray date, and nobody can read it -- the same reason options are capped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateCap {
+    earliest: NaiveDate,
+    latest: NaiveDate,
+}
+
+impl DateCap {
+    /// Checks the window makes sense, returning why when it does not.
+    ///
+    /// The past is allowed: "when did you first join?" is a fair question,
+    /// and it would be presumptuous to refuse it.
+    pub fn new(earliest: NaiveDate, latest: NaiveDate) -> Result<Self, String> {
+        if latest < earliest {
+            return Err("the latest date is before the earliest".to_string());
+        }
+        let cap = DateCap { earliest, latest };
+        if cap.days() > MAX_DATE_SPAN_DAYS {
+            return Err(format!(
+                "the date range can span at most {MAX_DATE_SPAN_DAYS} days"
+            ));
+        }
+        Ok(cap)
+    }
+
+    pub fn earliest(&self) -> NaiveDate {
+        self.earliest
+    }
+
+    pub fn latest(&self) -> NaiveDate {
+        self.latest
+    }
+
+    /// How many days the window holds, counting both ends.
+    pub fn days(&self) -> i64 {
+        (self.latest - self.earliest).num_days() + 1
+    }
+
+    pub fn contains(&self, date: NaiveDate) -> bool {
+        self.earliest <= date && date <= self.latest
+    }
+}
+
+/// Reads a calendar date as `YYYY-MM-DD` and nothing else.
+///
+/// A date has no time zone, which is the point: "the 5th" must mean the 5th
+/// to every voter, wherever they are. Anything carrying a time, or written
+/// loosely (`2026-1-5`), is refused rather than guessed at.
+pub fn parse_date(raw: &str) -> Option<NaiveDate> {
+    let raw = raw.trim();
+    if raw.len() != 10 {
+        return None;
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
+}
+
+/// The spelling a date goes back out in. The inverse of [`parse_date`].
+pub fn format_date(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
 
 /// How long a poll stays open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,6 +523,78 @@ mod tests {
 
         assert!(is_live(None, None, now));
         assert!(!is_live(Some(at("2026-08-24 12:00:00")), None, now));
+    }
+
+    // ------------------------------------------------------------- forms
+
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn form_spellings_are_fixed() {
+        assert_eq!(Kind::Poll.as_str(), "poll");
+        assert_eq!(Kind::Form.as_str(), "form");
+        assert_eq!(QuestionKind::Choice.as_str(), "choice");
+        assert_eq!(QuestionKind::Date.as_str(), "date");
+
+        for k in [Kind::Poll, Kind::Form] {
+            assert_eq!(Kind::parse(k.as_str()), Some(k));
+        }
+        for q in [QuestionKind::Choice, QuestionKind::Date] {
+            assert_eq!(QuestionKind::parse(q.as_str()), Some(q));
+        }
+        assert_eq!(Kind::parse("Form"), None, "parsing is exact, not lenient");
+        assert_eq!(QuestionKind::parse("text"), None);
+    }
+
+    #[test]
+    fn a_date_cap_includes_both_ends() {
+        let cap = DateCap::new(day("2026-12-01"), day("2026-12-31")).unwrap();
+
+        assert_eq!(cap.days(), 31);
+        assert!(cap.contains(day("2026-12-01")), "the earliest day is allowed");
+        assert!(cap.contains(day("2026-12-31")), "and so is the latest");
+        assert!(!cap.contains(day("2026-11-30")));
+        assert!(!cap.contains(day("2027-01-01")));
+    }
+
+    #[test]
+    fn a_single_day_window_is_a_valid_cap() {
+        let cap = DateCap::new(day("2026-12-05"), day("2026-12-05")).unwrap();
+        assert_eq!(cap.days(), 1);
+        assert!(cap.contains(day("2026-12-05")));
+    }
+
+    #[test]
+    fn a_window_that_ends_before_it_starts_is_refused() {
+        assert!(DateCap::new(day("2026-12-31"), day("2026-12-01")).is_err());
+    }
+
+    /// The span is inclusive, so a whole leap year is exactly the limit and a
+    /// day more is past it.
+    #[test]
+    fn a_window_may_span_a_leap_year_and_no_more() {
+        assert!(DateCap::new(day("2028-01-01"), day("2028-12-31")).is_ok());
+        assert!(DateCap::new(day("2028-01-01"), day("2029-01-01")).is_err(), "367 days");
+    }
+
+    #[test]
+    fn dates_are_read_strictly() {
+        assert_eq!(parse_date("2026-12-05"), Some(day("2026-12-05")));
+        assert_eq!(parse_date(" 2026-12-05 "), Some(day("2026-12-05")), "whitespace is trimmed");
+
+        assert_eq!(parse_date("2026-12-5"), None, "loose spellings are refused");
+        assert_eq!(parse_date("2026-02-30"), None, "an impossible date is refused");
+        assert_eq!(parse_date("2026-12-05T10:00:00Z"), None, "a date carries no time");
+        assert_eq!(parse_date("05/12/2026"), None);
+        assert_eq!(parse_date(""), None);
+    }
+
+    #[test]
+    fn a_date_goes_out_the_way_it_came_in() {
+        assert_eq!(format_date(day("2026-01-05")), "2026-01-05");
+        assert_eq!(parse_date(&format_date(day("2026-01-05"))), Some(day("2026-01-05")));
     }
 
     /// Ending early has to beat the clock, or the button would do nothing to a

@@ -730,3 +730,293 @@ test('both halves are requested, each by its own status', async () => {
     assert.ok(asked.some(u => u.includes('status=live')), `no live request: ${asked}`);
     assert.ok(asked.some(u => u.includes('status=past')), `no past request: ${asked}`);
 });
+
+// ---------------------------------------------------------------------------
+// Forms
+// ---------------------------------------------------------------------------
+
+/** A form shaped the way /api/polls returns one: a choice, a required single
+ *  date, and an optional multi-date question, all capped to December. */
+const form = (over = {}) => poll(Object.assign({
+    id: 5,
+    kind: 'form',
+    title: 'Season 9 launch',
+    voters: 12,
+    options: [],
+    responded: false,
+    questions: [
+        { id: 1, kind: 'choice', prompt: 'Modpack?', required: true, allowMultiple: false,
+          answered: 12, dates: [], selected: [], selectedDates: [],
+          options: [
+              { id: 10, label: 'Heavy', votes: 8, percent: 66.7 },
+              { id: 11, label: 'Light', votes: 4, percent: 33.3 },
+          ] },
+        { id: 2, kind: 'date', prompt: 'Launch day?', required: true, allowMultiple: false,
+          minDate: '2026-12-01', maxDate: '2026-12-31', answered: 12, options: [],
+          selected: [], selectedDates: [],
+          dates: [
+              { date: '2026-12-05', votes: 9, percent: 75 },
+              { date: '2026-12-12', votes: 3, percent: 25 },
+          ] },
+        { id: 3, kind: 'date', prompt: 'Days you can make?', required: false, allowMultiple: true,
+          minDate: '2026-12-01', maxDate: '2026-12-31', answered: 0, options: [],
+          selected: [], selectedDates: [], dates: [] },
+    ],
+}, over));
+
+const section = (card, id) => card.querySelector(`.form-q[data-q="${id}"]`);
+
+/** Draws a form into the page, as load() would. */
+function drawForm(ctx, doc, subject) {
+    const card = ctx.renderPoll(subject);
+    doc.getElementById('open-polls').appendChild(card);
+    return card;
+}
+
+function pickOption(card, questionId, index) {
+    const input = section(card, questionId).querySelectorAll('.choice input')[index];
+    input.checked = true;
+    input.dispatch('change');
+}
+
+function typeDate(card, questionId, value) {
+    const input = section(card, questionId).querySelector('.date-input');
+    input.value = value;
+    input.dispatch('input');
+    return input;
+}
+
+function addDate(card, questionId, value) {
+    typeDate(card, questionId, value);
+    section(card, questionId).querySelector('.btn-add').dispatch('click');
+}
+
+test('an unanswered form offers a ballot for every question, and no results', () => {
+    const { doc, ctx } = setup();
+    const card = drawForm(ctx, doc, form());
+
+    assert.equal(card.dataset.kind, 'form');
+    assert.equal(card.querySelectorAll('fieldset.form-q').length, 3);
+    assert.equal(card.querySelectorAll('.result').length, 0, 'results wait for an answer');
+
+    const radios = section(card, 1).querySelectorAll('.choice input');
+    assert.equal(radios.length, 2);
+    assert.equal(radios[0].type, 'radio');
+    assert.equal(radios[0].name, 'poll-5-q-1', 'each question is its own radio group');
+
+    const date = section(card, 2).querySelector('.date-input');
+    assert.equal(date.type, 'date');
+    assert.equal(date.min, '2026-12-01', 'the caps reach the picker');
+    assert.equal(date.max, '2026-12-31');
+    assert.match(section(card, 2).querySelector('.hint').textContent, /Dec/);
+
+    assert.match(section(card, 3).querySelector('.tag').textContent, /Optional/);
+    assert.ok(section(card, 3).querySelector('.btn-add'), 'a multi-date question collects picks');
+
+    assert.ok(card.querySelector('.btn-vote').disabled, 'nothing answered yet');
+    assert.equal(card.querySelector('.btn-vote').textContent, 'Submit answers');
+});
+
+test('the send button waits for every required question, not the optional one', () => {
+    const { doc, ctx } = setup();
+    const card = drawForm(ctx, doc, form());
+    const button = card.querySelector('.btn-vote');
+
+    pickOption(card, 1, 0);
+    assert.ok(button.disabled, 'the launch day is still required');
+
+    typeDate(card, 2, '2027-01-04');
+    assert.ok(button.disabled, 'a date past the cap is not an answer');
+
+    typeDate(card, 2, '2026-12-05');
+    assert.ok(!button.disabled, 'the optional question can be left');
+});
+
+test('multi-date picks stay inside the window, fold repeats and sort', () => {
+    const { doc, ctx } = setup();
+    const card = drawForm(ctx, doc, form());
+
+    addDate(card, 3, '2026-12-20');
+    addDate(card, 3, '2026-12-06');
+    addDate(card, 3, '2026-12-20');
+    assert.equal(section(card, 3).querySelectorAll('.date-chip').length, 2, 'the repeat folded');
+
+    addDate(card, 3, '2027-02-01');
+    assert.equal(section(card, 3).querySelectorAll('.date-chip').length, 2, 'past the cap is refused');
+    assert.match(doc.getElementById('toast-text').textContent, /Pick a day from/);
+
+    const answers = ctx.formAnswers(form(), card, new Map([[3, ['2026-12-06', '2026-12-20']]]));
+    assert.deepEqual(answers[2].dates, ['2026-12-06', '2026-12-20']);
+
+    section(card, 3).querySelectorAll('.date-chip button')[0].dispatch('click');
+    assert.equal(section(card, 3).querySelectorAll('.date-chip').length, 1, 'a chip can be removed');
+});
+
+test('submitting sends one answer per answered question and draws what comes back', async () => {
+    const { doc, ctx } = setup();
+    let sent = null;
+
+    const back = form({
+        responded: true,
+        voters: 13,
+        questions: form().questions.map(q => Object.assign({}, q, {
+            selected: q.id === 1 ? [11] : [],
+            selectedDates: q.id === 2 ? ['2026-12-05'] : q.id === 3 ? ['2026-12-06', '2026-12-20'] : [],
+        })),
+    });
+    ctx._fetch = async (url, init) => {
+        sent = { url, body: JSON.parse(init.body) };
+        return { ok: true, json: async () => back };
+    };
+
+    const subject = form();
+    const card = drawForm(ctx, doc, subject);
+    pickOption(card, 1, 1);
+    typeDate(card, 2, '2026-12-05');
+    addDate(card, 3, '2026-12-20');
+    addDate(card, 3, '2026-12-06');
+
+    card.querySelector('.btn-vote').dispatch('click');
+    await settled();
+
+    assert.equal(sent.url, '/api/polls/5/vote');
+    assert.deepEqual(sent.body, { answers: [
+        { questionId: 1, optionIds: [11] },
+        { questionId: 2, dates: ['2026-12-05'] },
+        { questionId: 3, dates: ['2026-12-06', '2026-12-20'] },
+    ] });
+
+    const fresh = doc.getElementById('open-polls').querySelector('.poll');
+    assert.equal(fresh.querySelectorAll('fieldset.form-q').length, 0, 'the ballot is replaced');
+    assert.equal(fresh.querySelectorAll('section.form-q').length, 3, 'by every question\'s results');
+    assert.match(fresh.querySelector('.foot-note').textContent, /13 responses/);
+    assert.match(doc.getElementById('toast-text').textContent, /Answers saved/);
+});
+
+test('an optional question left blank is not sent at all', async () => {
+    const { doc, ctx } = setup();
+    let sent = null;
+    ctx._fetch = async (url, init) => {
+        sent = JSON.parse(init.body);
+        return { ok: true, json: async () => form({ responded: true }) };
+    };
+
+    const subject = form();
+    const card = drawForm(ctx, doc, subject);
+    pickOption(card, 1, 0);
+    typeDate(card, 2, '2026-12-12');
+    await ctx.castForm(subject, card, new Map([[3, []]]));
+
+    assert.deepEqual(sent.answers.map(a => a.questionId), [1, 2]);
+});
+
+test('an answered form shows your picks and can be reopened with them filled in', () => {
+    const { doc, ctx } = setup();
+    const answered = form({
+        responded: true,
+        questions: form().questions.map(q => Object.assign({}, q, {
+            selected: q.id === 1 ? [10] : [],
+            selectedDates: q.id === 2 ? ['2026-12-05'] : q.id === 3 ? ['2026-12-12'] : [],
+        })),
+    });
+    const card = drawForm(ctx, doc, answered);
+
+    const launch = section(card, 2).querySelectorAll('.result');
+    assert.equal(launch.length, 2, 'one bar per date somebody picked');
+    assert.ok(launch[0].classList.contains('leading'));
+    assert.ok(launch[0].querySelector('.yours'), 'your date is marked');
+    assert.match(launch[0].querySelector('.result-name').textContent, /5/);
+    assert.match(section(card, 3).textContent, /No dates picked yet/);
+    assert.match(section(card, 3).textContent, /0 answered/);
+
+    card.querySelector('.btn-quiet').dispatch('click');
+    const reopened = doc.getElementById('open-polls').querySelector('.poll');
+
+    assert.equal(reopened.querySelectorAll('fieldset.form-q').length, 3, 'the ballot is back');
+    assert.ok(section(reopened, 1).querySelectorAll('.choice input')[0].checked, 'with your option');
+    assert.equal(section(reopened, 2).querySelector('.date-input').value, '2026-12-05', 'your date');
+    assert.equal(section(reopened, 3).querySelectorAll('.date-chip').length, 1, 'and your picks');
+    assert.equal(reopened.querySelector('.btn-vote').textContent, 'Save answers');
+    assert.ok(!reopened.querySelector('.btn-vote').disabled, 'already complete, so sendable');
+});
+
+test('a closed form shows its results and offers no controls', () => {
+    const { doc, ctx } = setup();
+    const card = drawForm(ctx, doc, form({ live: false, canVote: false }));
+
+    assert.equal(card.dataset.state, 'closed');
+    assert.equal(card.querySelectorAll('section.form-q').length, 3);
+    assert.ok(!card.querySelector('.btn-vote'));
+    assert.ok(!card.querySelector('.btn-quiet'));
+});
+
+test('a refused form says why and leaves the ballot as it was', async () => {
+    const { doc, ctx } = setup();
+    ctx._fetch = async () => ({
+        ok: false,
+        status: 400,
+        json: async () => ({ error: '"Launch day?": pick a date from 2026-12-01 to 2026-12-31' }),
+    });
+
+    const subject = form();
+    const card = drawForm(ctx, doc, subject);
+    pickOption(card, 1, 0);
+    typeDate(card, 2, '2026-12-05');
+    card.querySelector('.btn-vote').dispatch('click');
+    await settled();
+
+    assert.match(doc.getElementById('toast-text').textContent, /Launch day/);
+    assert.ok(!card.querySelector('.btn-vote').disabled);
+    assert.equal(card.querySelector('.btn-vote').textContent, 'Submit answers');
+    assert.equal(section(card, 2).querySelector('.date-input').value, '2026-12-05', 'nothing was lost');
+});
+
+/// Dates are typed into inputs, not ticked, so the check that holds refreshes
+/// for a ticked option would not see them.
+test('a refresh is held back while somebody is part-way through a form', async () => {
+    const { doc, ctx } = setup();
+    let asked = 0;
+    ctx._fetch = async url => {
+        asked++;
+        return {
+            ok: true,
+            json: async () => ({ polls: String(url).includes('past') ? [] : [form()], you: 'Joe' }),
+        };
+    };
+
+    await ctx.load();
+    const card = doc.getElementById('open-polls').querySelector('.poll');
+    typeDate(card, 2, '2026-12-05');
+
+    asked = 0;
+    for (let i = 0; i < 4; i++) ctx._tick();
+
+    assert.equal(asked, 0, 'their date survives the refresh that was due');
+    assert.equal(section(doc.getElementById('open-polls').querySelector('.poll'), 2)
+        .querySelector('.date-input').value, '2026-12-05');
+});
+
+test('a form date reads as the same day in every time zone', () => {
+    const before = process.env.TZ;
+    try {
+        for (const zone of ['America/Los_Angeles', 'Pacific/Kiritimati', 'UTC']) {
+            process.env.TZ = zone;
+            const { ctx } = setup();
+            assert.match(ctx.day('2026-12-05'), /\b5\b/, `in ${zone}`);
+            assert.doesNotMatch(ctx.day('2026-12-05'), /\b4\b|\b6\b/, `in ${zone}`);
+        }
+    } finally {
+        if (before === undefined) delete process.env.TZ; else process.env.TZ = before;
+    }
+});
+
+test('a form question containing markup is text, not markup', () => {
+    const { doc, ctx } = setup();
+    const nasty = '<img src=x onerror=alert(1)>';
+    const f = form();
+    f.questions[0].prompt = nasty;
+    const card = drawForm(ctx, doc, f);
+
+    assert.equal(section(card, 1).querySelector('.form-q-title').textContent, nasty);
+    assert.equal(section(card, 1).querySelector('.form-q-title').innerHTML, '');
+});
