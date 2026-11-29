@@ -5,15 +5,15 @@
 //! develop:
 //!
 //!   * `/api/admin/polls` — create, browse live and past, end early, extend,
-//!     delete. Gated by `Require<perm::PollsManage>`, which re-checks the
-//!     database rather than trusting a token whose expiry is never validated.
+//!     shorten, delete. Gated by `Require<perm::PollsManage>`, which re-checks
+//!     the database rather than trusting a token whose expiry is never validated.
 //!   * `/api/polls` — what the player-facing frontend calls: which polls I may
 //!     answer, what one says, whether I may vote on it, and casting a vote.
 //!
 //! **Two kinds.** A *poll* asks one question, its options on the poll itself.
 //! A *form* asks several, each either a choice (options, like a poll) or a
 //! date picked inside a window the admin set. Audiences, exclusions, closing
-//! times, ending, extending and deleting all key on `polls.id` and treat both
+//! times, ending, extending, shortening and deleting all key on `polls.id` and treat both
 //! kinds alike; only creating, voting and the response shape differ.
 //!
 //! **On anonymity.** A vote is a row in `poll_votes` carrying the voter's id,
@@ -161,6 +161,8 @@ struct PollOut {
     #[serde(rename = "endedEarly")]
     ended_early: bool,
     extended: bool,
+    /// True when its closing time was brought forward from the one it opened with.
+    shortened: bool,
     audiences: Vec<String>,
     #[serde(rename = "audienceLabels")]
     audience_labels: Vec<String>,
@@ -387,6 +389,7 @@ async fn poll_response(
 
         let duration = Duration::parse(&row.duration);
         let extended = was_extended(duration.as_ref(), row.created_at, row.closes_at);
+        let shortened = was_shortened(duration.as_ref(), row.created_at, row.closes_at);
         let live = polls::is_live(row.ended_at, row.closes_at, at);
 
         // "Ended early" means a person stopped it while it still had time. A
@@ -414,6 +417,7 @@ async fn poll_response(
             live,
             ended_early,
             extended,
+            shortened,
             audiences: audience_codes,
             audience_labels,
             excluded_count: excluded.get(&row.id).copied().unwrap_or(0),
@@ -1264,19 +1268,40 @@ async fn extend_poll(
     state: web::Data<AppState>,
     admin: Require<perm::PollsManage>,
     path: web::Path<i64>,
-    body: web::Json<ExtendBody>,
+    body: web::Json<AdjustBody>,
 ) -> Result<HttpResponse, AppError> {
-    let poll_id = path.into_inner();
+    adjust_poll(state, admin, path.into_inner(), body.into_inner(), Change::Extend).await
+}
 
+/// POST /api/admin/polls/{id}/shorten — bring a live poll's closing time
+/// forward (admin only). The poll must still be open afterwards: closing it
+/// now is what ending it early is for.
+async fn shorten_poll(
+    state: web::Data<AppState>,
+    admin: Require<perm::PollsManage>,
+    path: web::Path<i64>,
+    body: web::Json<AdjustBody>,
+) -> Result<HttpResponse, AppError> {
+    adjust_poll(state, admin, path.into_inner(), body.into_inner(), Change::Shorten).await
+}
+
+/// Moves a live poll's closing time by `body.by` in the direction of `change`.
+async fn adjust_poll(
+    state: web::Data<AppState>,
+    admin: Require<perm::PollsManage>,
+    poll_id: i64,
+    body: AdjustBody,
+    change: Change,
+) -> Result<HttpResponse, AppError> {
     let by = match body.by.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(raw) => Extension::parse(raw),
+        Some(raw) => TimeStep::parse(raw),
     }
     .ok_or_else(|| {
-        AppError::BadRequest(format!("by must be one of: {}", Extension::allowed()))
+        AppError::BadRequest(format!("by must be one of: {}", TimeStep::allowed()))
     })?;
 
-    // Required, not optional: an extension is relative, and the server has to
+    // Required, not optional: the change is relative, and the server has to
     // know what the admin believed it was relative to
     let seen = body
         .closes_at
@@ -1285,20 +1310,21 @@ async fn extend_poll(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             AppError::BadRequest(
-                "closesAt is required: the closing time the extension is added to".to_string(),
+                "closesAt is required: the closing time the change applies to".to_string(),
             )
         })?;
 
     let row = load_one(&state.pool, poll_id).await?;
     let at = now();
 
-    let target = extension_target(row.ended_at, row.closes_at, seen, by, at)
+    let target = adjusted_closing(row.ended_at, row.closes_at, seen, by, change, at)
         .map_err(|refusal| AppError::Conflict(refusal.message().to_string()))?;
 
     // Every condition checked above is repeated in the WHERE clause, so this
     // is one atomic compare-and-set. The poll cannot be ended, run out, or be
-    // extended by someone else between the read and this write and still have
-    // the write land on top of the old value.
+    // moved by someone else between the read and this write and still have
+    // the write land on top of the old value. A shortened target was already
+    // checked to be after `at`, the same instant bound here.
     let result = sqlx::query(
         "UPDATE polls SET closes_at = ?
          WHERE id = ? AND ended_at IS NULL AND closes_at = ? AND closes_at > ?",
@@ -1311,14 +1337,16 @@ async fn extend_poll(
     .await?;
 
     if result.rows_affected() == 0 {
-        return Err(AppError::Conflict(
-            "This poll changed while you were extending it. Refresh and try again.".to_string(),
-        ));
+        return Err(AppError::Conflict(format!(
+            "This poll changed while you were {} it. Refresh and try again.",
+            change.doing()
+        )));
     }
 
     log::info!(
-        "poll {} extended by {} by {} (now closes {})",
+        "poll {} {} by {} by {} (now closes {})",
         poll_id,
+        change.done(),
         by.as_str(),
         admin.username,
         rfc3339(target)
@@ -2028,9 +2056,34 @@ async fn delete_poll(
     Ok(HttpResponse::Ok().json(serde_json::json!({ "deleted": poll_id })))
 }
 
-// Helpers for extending
+// Helpers for extending and shortening
+
+/// Which way a closing time is moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Extension {
+enum Change {
+    Extend,
+    Shorten,
+}
+
+impl Change {
+    fn doing(&self) -> &'static str {
+        match self {
+            Change::Extend => "extending",
+            Change::Shorten => "shortening",
+        }
+    }
+
+    fn done(&self) -> &'static str {
+        match self {
+            Change::Extend => "extended",
+            Change::Shorten => "shortened",
+        }
+    }
+}
+
+/// How much a closing time is moved by, either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeStep {
     OneHour,
     TwelveHours,
     OneDay,
@@ -2038,13 +2091,13 @@ enum Extension {
     SevenDays,
 }
 
-impl Extension {
-    const ALL: [Extension; 5] = [
-        Extension::OneHour,
-        Extension::TwelveHours,
-        Extension::OneDay,
-        Extension::ThreeDays,
-        Extension::SevenDays,
+impl TimeStep {
+    const ALL: [TimeStep; 5] = [
+        TimeStep::OneHour,
+        TimeStep::TwelveHours,
+        TimeStep::OneDay,
+        TimeStep::ThreeDays,
+        TimeStep::SevenDays,
     ];
 
     fn parse(code: &str) -> Option<Self> {
@@ -2053,21 +2106,21 @@ impl Extension {
 
     fn as_str(&self) -> &'static str {
         match self {
-            Extension::OneHour => "1h",
-            Extension::TwelveHours => "12h",
-            Extension::OneDay => "1d",
-            Extension::ThreeDays => "3d",
-            Extension::SevenDays => "7d",
+            TimeStep::OneHour => "1h",
+            TimeStep::TwelveHours => "12h",
+            TimeStep::OneDay => "1d",
+            TimeStep::ThreeDays => "3d",
+            TimeStep::SevenDays => "7d",
         }
     }
 
     fn span(&self) -> chrono::Duration {
         match self {
-            Extension::OneHour => chrono::Duration::hours(1),
-            Extension::TwelveHours => chrono::Duration::hours(12),
-            Extension::OneDay => chrono::Duration::days(1),
-            Extension::ThreeDays => chrono::Duration::days(3),
-            Extension::SevenDays => chrono::Duration::days(7),
+            TimeStep::OneHour => chrono::Duration::hours(1),
+            TimeStep::TwelveHours => chrono::Duration::hours(12),
+            TimeStep::OneDay => chrono::Duration::days(1),
+            TimeStep::ThreeDays => chrono::Duration::days(3),
+            TimeStep::SevenDays => chrono::Duration::days(7),
         }
     }
 
@@ -2076,33 +2129,55 @@ impl Extension {
     }
 }
 
+/// How far a poll's closing time now is from the one it was opened with:
+/// positive when extended, negative when shortened. `None` for a permanent
+/// poll, which has neither.
+fn moved_by(
+    duration: Option<&Duration>,
+    created_at: NaiveDateTime,
+    closes_at: Option<NaiveDateTime>,
+) -> Option<chrono::Duration> {
+    let natural = duration.and_then(|d| d.closes_at(created_at))?;
+    Some(closes_at? - natural)
+}
+
+/// More than a second either way, so rounding in storage never counts.
 fn was_extended(
     duration: Option<&Duration>,
     created_at: NaiveDateTime,
     closes_at: Option<NaiveDateTime>,
 ) -> bool {
-    let natural = duration.and_then(|d| d.closes_at(created_at));
-    match (closes_at, natural) {
-        (Some(actual), Some(natural)) => actual - natural > chrono::Duration::seconds(1),
-        _ => false,
-    }
+    moved_by(duration, created_at, closes_at).is_some_and(|d| d > chrono::Duration::seconds(1))
 }
 
-/// Why a poll cannot be extended
+fn was_shortened(
+    duration: Option<&Duration>,
+    created_at: NaiveDateTime,
+    closes_at: Option<NaiveDateTime>,
+) -> bool {
+    moved_by(duration, created_at, closes_at).is_some_and(|d| d < chrono::Duration::seconds(-1))
+}
+
+/// Why a poll's closing time cannot be moved
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExtendRefusal {
+enum AdjustRefusal {
     Closed,
     Permanent,
     Stale,
+    /// Shortening by that much would leave it closed already.
+    TooShort,
 }
 
-impl ExtendRefusal {
+impl AdjustRefusal {
     fn message(&self) -> &'static str {
         match self {
-            ExtendRefusal::Closed => "This poll has already closed",
-            ExtendRefusal::Permanent => "This poll is permanent, so it has no closing time to move",
-            ExtendRefusal::Stale => {
+            AdjustRefusal::Closed => "This poll has already closed",
+            AdjustRefusal::Permanent => "This poll is permanent, so it has no closing time to move",
+            AdjustRefusal::Stale => {
                 "This poll's closing time changed since you loaded it. Refresh and try again."
+            }
+            AdjustRefusal::TooShort => {
+                "That is more time than this poll has left. Take off less, or end it early instead."
             }
         }
     }
@@ -2115,7 +2190,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("", web::get().to(list_polls_admin))
             .route("/{id}", web::delete().to(delete_poll))
             .route("/{id}/end", web::post().to(end_poll))
-            .route("/{id}/extend", web::post().to(extend_poll)),
+            .route("/{id}/extend", web::post().to(extend_poll))
+            .route("/{id}/shorten", web::post().to(shorten_poll)),
     )
     .service(
         web::scope("/polls")
@@ -2127,28 +2203,38 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 }
 
 /// The new closing time or why none
-fn extension_target(
+fn adjusted_closing(
     ended_at: Option<NaiveDateTime>,
     closes_at: Option<NaiveDateTime>,
     seen: &str,
-    by: Extension,
+    by: TimeStep,
+    change: Change,
     at: NaiveDateTime,
-) -> Result<NaiveDateTime, ExtendRefusal> {
+) -> Result<NaiveDateTime, AdjustRefusal> {
     if !polls::is_live(ended_at, closes_at, at) {
-        return Err(ExtendRefusal::Closed);
+        return Err(AdjustRefusal::Closed);
     }
     let Some(closes) = closes_at else {
-        return Err(ExtendRefusal::Permanent);
+        return Err(AdjustRefusal::Permanent);
     };
     if rfc3339(closes) != seen.trim() {
-        return Err(ExtendRefusal::Stale);
+        return Err(AdjustRefusal::Stale);
     }
-    // Added to the closing time, not now
-    Ok(closes + by.span())
+    // Moved from the closing time, not from now
+    match change {
+        Change::Extend => Ok(closes + by.span()),
+        Change::Shorten => {
+            let target = closes - by.span();
+            if target <= at {
+                return Err(AdjustRefusal::TooShort);
+            }
+            Ok(target)
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ExtendBody {
+pub struct AdjustBody {
     by: Option<String>,
     #[serde(rename = "closesAt")]
     closes_at: Option<String>,
@@ -2413,22 +2499,28 @@ mod tests {
     }
 
     #[test]
-    fn extensions_parse_their_own_names_and_nothing_else() {
-        for e in Extension::ALL {
-            assert_eq!(Extension::parse(e.as_str()), Some(e));
+    fn time_steps_parse_their_own_names_and_nothing_else() {
+        for e in TimeStep::ALL {
+            assert_eq!(TimeStep::parse(e.as_str()), Some(e));
         }
-        assert_eq!(Extension::parse("14d"), None);
-        assert_eq!(Extension::parse(""), None);
-        assert_eq!(Extension::parse("permanent"), None, "that is ending, not extending");
+        assert_eq!(TimeStep::parse("14d"), None);
+        assert_eq!(TimeStep::parse(""), None);
+        assert_eq!(TimeStep::parse("permanent"), None, "that is ending, not extending");
     }
 
     /// One more day means one more than it had, not one day from now.
     #[test]
     fn an_extension_is_added_to_the_closing_time_not_to_now() {
         let closes = sep25(20);
-        let target =
-            extension_target(None, Some(closes), &rfc3339(closes), Extension::OneDay, sep25(12))
-                .unwrap();
+        let target = adjusted_closing(
+            None,
+            Some(closes),
+            &rfc3339(closes),
+            TimeStep::OneDay,
+            Change::Extend,
+            sep25(12),
+        )
+        .unwrap();
 
         assert_eq!(target, closes + chrono::Duration::days(1));
     }
@@ -2437,21 +2529,29 @@ mod tests {
     fn a_closed_poll_cannot_be_extended() {
         let closes = sep25(10);
         assert_eq!(
-            extension_target(None, Some(closes), &rfc3339(closes), Extension::OneDay, sep25(12)),
-            Err(ExtendRefusal::Closed),
+            adjusted_closing(
+                None,
+                Some(closes),
+                &rfc3339(closes),
+                TimeStep::OneDay,
+                Change::Extend,
+                sep25(12)
+            ),
+            Err(AdjustRefusal::Closed),
             "ran out by the clock"
         );
 
         let closes = sep25(20);
         assert_eq!(
-            extension_target(
+            adjusted_closing(
                 Some(sep25(11)),
                 Some(closes),
                 &rfc3339(closes),
-                Extension::OneDay,
+                TimeStep::OneDay,
+                Change::Extend,
                 sep25(12)
             ),
-            Err(ExtendRefusal::Closed),
+            Err(AdjustRefusal::Closed),
             "ended by hand, with time still on the clock"
         );
     }
@@ -2459,8 +2559,8 @@ mod tests {
     #[test]
     fn a_permanent_poll_has_nothing_to_extend() {
         assert_eq!(
-            extension_target(None, None, "", Extension::OneDay, sep25(12)),
-            Err(ExtendRefusal::Permanent)
+            adjusted_closing(None, None, "", TimeStep::OneDay, Change::Extend, sep25(12)),
+            Err(AdjustRefusal::Permanent)
         );
     }
 
@@ -2471,8 +2571,15 @@ mod tests {
         let actual = seen + chrono::Duration::days(1);
 
         assert_eq!(
-            extension_target(None, Some(actual), &rfc3339(seen), Extension::OneDay, sep25(12)),
-            Err(ExtendRefusal::Stale)
+            adjusted_closing(
+                None,
+                Some(actual),
+                &rfc3339(seen),
+                TimeStep::OneDay,
+                Change::Extend,
+                sep25(12)
+            ),
+            Err(AdjustRefusal::Stale)
         );
     }
 
@@ -2491,6 +2598,99 @@ mod tests {
 
         let permanent = Duration::parse("permanent").unwrap();
         assert!(!was_extended(Some(&permanent), created, None));
+    }
+
+    #[test]
+    fn shortening_takes_time_off_the_closing_time() {
+        let closes = sep25(20);
+        let target = adjusted_closing(
+            None,
+            Some(closes),
+            &rfc3339(closes),
+            TimeStep::OneHour,
+            Change::Shorten,
+            sep25(12),
+        )
+        .unwrap();
+
+        assert_eq!(target, sep25(19));
+    }
+
+    /// Closing it now is ending it, which has its own button and its own
+    /// "ended early" record.
+    #[test]
+    fn a_poll_cannot_be_shortened_to_now_or_earlier() {
+        let closes = sep25(20);
+        for at in [sep25(8), sep25(9)] {
+            assert_eq!(
+                adjusted_closing(
+                    None,
+                    Some(closes),
+                    &rfc3339(closes),
+                    TimeStep::TwelveHours,
+                    Change::Shorten,
+                    at
+                ),
+                Err(AdjustRefusal::TooShort),
+                "8:00 closes exactly at the moment asked; 9:00 would already have closed"
+            );
+        }
+        assert!(adjusted_closing(
+            None,
+            Some(closes),
+            &rfc3339(closes),
+            TimeStep::TwelveHours,
+            Change::Shorten,
+            sep25(7)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn shortening_is_refused_for_the_same_reasons_as_extending() {
+        let closes = sep25(20);
+        assert_eq!(
+            adjusted_closing(None, None, "", TimeStep::OneHour, Change::Shorten, sep25(12)),
+            Err(AdjustRefusal::Permanent)
+        );
+        assert_eq!(
+            adjusted_closing(
+                Some(sep25(11)),
+                Some(closes),
+                &rfc3339(closes),
+                TimeStep::OneHour,
+                Change::Shorten,
+                sep25(12)
+            ),
+            Err(AdjustRefusal::Closed)
+        );
+        assert_eq!(
+            adjusted_closing(
+                None,
+                Some(closes),
+                &rfc3339(closes + chrono::Duration::hours(1)),
+                TimeStep::OneHour,
+                Change::Shorten,
+                sep25(12)
+            ),
+            Err(AdjustRefusal::Stale),
+            "two admins each taking off an hour must not take off two"
+        );
+    }
+
+    #[test]
+    fn shortened_means_earlier_than_the_poll_was_opened_with() {
+        let created = sep25(12);
+        let three_days = Duration::parse("3d").unwrap();
+        let natural = created + chrono::Duration::days(3);
+        let earlier = Some(natural - chrono::Duration::hours(1));
+
+        assert!(!was_shortened(Some(&three_days), created, Some(natural)));
+        assert!(was_shortened(Some(&three_days), created, earlier));
+        assert!(!was_extended(Some(&three_days), created, earlier));
+
+        let permanent = Duration::parse("permanent").unwrap();
+        assert!(!was_shortened(Some(&permanent), created, None));
     }
     // ------------------------------------------------------------------ forms
 

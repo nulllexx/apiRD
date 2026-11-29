@@ -738,6 +738,82 @@ test('a refused extension says why and frees the button', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// Shortening a poll
+// ---------------------------------------------------------------------------
+
+test('a timed live poll offers Take off time next to Add time, sharing one amount', () => {
+    const { ctx } = setup();
+
+    const card = ctx.renderPoll(poll());
+    assert.ok(card.querySelector('.poll-shorten-btn'));
+    assert.equal(card.querySelectorAll('.poll-extend-by').length, 1, 'one amount for both buttons');
+    assert.ok(!ctx.renderPoll(poll({ closesAt: null })).querySelector('.poll-shorten-btn'),
+        'a permanent poll has no closing time to move');
+    assert.ok(!ctx.renderPoll(poll({ live: false })).querySelector('.poll-shorten-btn'));
+});
+
+test('a shortened poll says so', () => {
+    const { ctx } = setup();
+
+    assert.match(ctx.renderPoll(poll({ shortened: true })).querySelector('.poll-state').textContent,
+        /· shortened$/);
+    assert.doesNotMatch(ctx.renderPoll(poll()).querySelector('.poll-state').textContent, /shortened/);
+});
+
+test('shortening posts the amount and the closing time to the shorten route', async () => {
+    let sent = null;
+    let listed = 0;
+    const subject = poll(); // closes a day from now
+
+    const { ctx, alertText } = setup(async (url, init) => {
+        if (init && init.method === 'POST') {
+            sent = { url, body: JSON.parse(init.body) };
+            return { ok: true, json: async () => poll({ shortened: true }) };
+        }
+        listed++;
+        return { ok: true, json: async () => ({ polls: [], page: 1, pages: 1, total: 0 }) };
+    });
+
+    await ctx.shortenPoll(subject, '12h', { disabled: false });
+
+    assert.equal(sent.url, '/api/admin/polls/1/shorten');
+    assert.deepEqual(sent.body, { by: '12h', closesAt: subject.closesAt });
+    assert.equal(listed, 1, 'the live list is redrawn');
+    assert.match(alertText(), /Took off 12 hours/);
+});
+
+test('taking off more time than is left is refused before asking', async () => {
+    let called = false;
+    let asked = false;
+    const { ctx, alertText } = setup(async () => { called = true; return { ok: true, json: async () => ({}) }; });
+    ctx.askConfirm = async () => { asked = true; return true; };
+
+    await ctx.shortenPoll(poll(), '1d', { disabled: false }); // closes in exactly a day
+
+    assert.ok(!asked && !called);
+    assert.match(alertText(), /end it early/);
+});
+
+test('a refused shortening says why and frees the button', async () => {
+    const { ctx, alertText } = setup(async (url, init) => {
+        if (init && init.method === 'POST') {
+            return {
+                ok: false,
+                status: 409,
+                json: async () => ({ error: 'That is more time than this poll has left.' }),
+            };
+        }
+        return { ok: true, json: async () => ({ polls: [], page: 1, pages: 1, total: 0 }) };
+    });
+
+    const button = { disabled: false };
+    await ctx.shortenPoll(poll(), '1h', button);
+
+    assert.match(alertText(), /more time than this poll has left/);
+    assert.ok(!button.disabled, 'the button must not stay stuck');
+});
+
+// ---------------------------------------------------------------------------
 // Ending a poll
 // ---------------------------------------------------------------------------
 

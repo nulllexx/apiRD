@@ -282,6 +282,20 @@ async fn poll_routes_reject_anonymous_callers() {
         "POST /api/admin/polls/{{id}}/end must require an admin session"
     );
 
+    // Moving the closing time either way.
+    for verb in ["extend", "shorten"] {
+        let req = test::TestRequest::post()
+            .uri(&format!("/api/admin/polls/1/{verb}"))
+            .set_json(serde_json::json!({ "by": "1h", "closesAt": "2026-01-01T00:00:00Z" }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "POST /api/admin/polls/{{id}}/{verb} must require an admin session"
+        );
+    }
+
     // With the panel header, so it is the missing session that refuses it.
     let req = test::TestRequest::delete()
         .uri("/api/admin/polls/1")
@@ -1076,6 +1090,61 @@ async fn a_poll_can_be_opened_voted_on_changed_and_ended() {
         "the new poll should be live: {body}"
     );
     assert_eq!(body["page"], 1);
+
+    // ---------------------------------------------- shorten, then extend back
+    let opened_closes = body["polls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == poll_id)
+        .and_then(|p| p["closesAt"].as_str())
+        .expect("a 7-day poll has a closing time")
+        .to_string();
+    let move_close = |verb: &str, by: &str, closes_at: &str, cookie| {
+        test::TestRequest::post()
+            .uri(&format!("/api/admin/polls/{poll_id}/{verb}"))
+            .cookie(cookie)
+            .set_json(serde_json::json!({ "by": by, "closesAt": closes_at }))
+            .to_request()
+    };
+    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).expect("rfc3339");
+
+    // Voters cannot move it.
+    let resp = test::call_service(&app, move_close("shorten", "1d", &opened_closes, member.clone())).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = test::call_service(&app, move_close("shorten", "1d", &opened_closes, admin.clone())).await;
+    let status = resp.status();
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "shortening failed: {body}");
+    assert_eq!(body["live"], true);
+    assert_eq!(body["shortened"], true);
+    assert_eq!(body["extended"], false);
+    let shortened_closes = body["closesAt"].as_str().unwrap().to_string();
+    assert_eq!(
+        parse(&opened_closes) - parse(&shortened_closes),
+        chrono::Duration::days(1),
+        "a day comes off the closing time"
+    );
+
+    // The same request again comes from a page showing the old closing time.
+    let resp = test::call_service(&app, move_close("shorten", "1d", &opened_closes, admin.clone())).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "a stale shorten must not take off a second day");
+
+    // Six days left: taking off seven would close it, which is ending it.
+    let resp = test::call_service(&app, move_close("shorten", "7d", &shortened_closes, admin.clone())).await;
+    let status = resp.status();
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("end it early"), "{body}");
+
+    let resp = test::call_service(&app, move_close("extend", "1d", &shortened_closes, admin.clone())).await;
+    let status = resp.status();
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "extending failed: {body}");
+    assert_eq!(parse(body["closesAt"].as_str().unwrap()), parse(&opened_closes));
+    assert_eq!(body["shortened"], false, "back where it started");
+    assert_eq!(body["extended"], false);
 
     // ------------------------------------------------------------ end early
     let req = test::TestRequest::post()

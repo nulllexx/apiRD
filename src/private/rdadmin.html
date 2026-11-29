@@ -8718,6 +8718,7 @@
                 : `Closed · ${pollDate(at)}`;
         }
         if (poll.extended) state.textContent += ' · extended';
+        if (poll.shortened) state.textContent += ' · shortened';
         head.appendChild(state);
         card.appendChild(head);
 
@@ -8957,11 +8958,11 @@
 
         const select = document.createElement('select');
         select.className = 'form-control poll-extend-by';
-        select.setAttribute('aria-label', `How much time to add to "${poll.title}"`);
+        select.setAttribute('aria-label', `How much time to add to or take off "${poll.title}"`);
         POLL_EXTENSIONS.forEach(ext => {
             const option = document.createElement('option');
             option.value = ext.code;
-            option.textContent = `+${ext.label}`;
+            option.textContent = ext.label;
             select.appendChild(option);
         });
         select.value = pollExtendChoice.get(poll.id) || POLL_EXTENSION_DEFAULT;
@@ -8975,28 +8976,54 @@
         button.addEventListener('click', () => extendPoll(poll, select.value, button));
         wrap.appendChild(button);
 
+        const shorten = document.createElement('button');
+        shorten.type = 'button';
+        shorten.className = 'btn btn-outline poll-shorten-btn';
+        shorten.textContent = 'Take off time';
+        shorten.addEventListener('click', () => shortenPoll(poll, select.value, shorten));
+        wrap.appendChild(shorten);
+
         return wrap;
     }
 
-    async function extendPoll(poll, code, button) {
+    function extendPoll(poll, code, button) {
+        return movePollClose(poll, code, button, 'extend');
+    }
+
+    function shortenPoll(poll, code, button) {
+        return movePollClose(poll, code, button, 'shorten');
+    }
+
+    /* Moves a live poll's closing time by one of POLL_EXTENSIONS, later for
+       'extend' and earlier for 'shorten'. */
+    async function movePollClose(poll, code, button, way) {
         const ext = POLL_EXTENSIONS.find(e => e.code === code);
         if (!ext || !poll.closesAt) return;
 
-        const to = new Date(new Date(poll.closesAt).getTime() + ext.ms);
+        const shorten = way === 'shorten';
+        const to = new Date(new Date(poll.closesAt).getTime() + (shorten ? -ext.ms : ext.ms));
 
-        // Asked first because it cannot be undone
+        // The server refuses this too; saying so here saves a confirmation
+        // that could only fail.
+        if (shorten && to.getTime() <= Date.now()) {
+            pollAlert(`"${poll.title}" has less than ${ext.label} left. ` +
+                      'Take off less, or end it early instead.', 'error');
+            return;
+        }
+
+        // Asked first: voters see the new closing time straight away
         const ok = await askConfirm({
-            title: `Add ${ext.label}?`,
+            title: shorten ? `Take off ${ext.label}?` : `Add ${ext.label}?`,
             body: `"${poll.title}" will close at ${pollDate(to.toISOString())} ` +
-                  `instead of ${pollDate(poll.closesAt)}.\n\n` +
-                  'Time can be added but not taken back off.',
-            confirmLabel: `Add ${ext.label}`
+                  `instead of ${pollDate(poll.closesAt)}.` +
+                  (shorten ? '\n\nAnyone who has not answered by then will miss it.' : ''),
+            confirmLabel: shorten ? `Take off ${ext.label}` : `Add ${ext.label}`
         });
         if (!ok) return;
 
         button.disabled = true;
         try {
-            const response = await fetch(`/api/admin/polls/${poll.id}/extend`, {
+            const response = await fetch(`/api/admin/polls/${poll.id}/${way}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 credentials: 'include',
@@ -9006,12 +9033,13 @@
             const data = await response.json().catch(() => ({}));
             if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
 
+            const done = shorten ? `Took off ${ext.label}.` : `Added ${ext.label}.`;
             pollAlert(data.closesAt
-                ? `Added ${ext.label}. Closes in ${pollRemaining(data.closesAt)}.`
-                : `Added ${ext.label}.`);
+                ? `${done} Closes in ${pollRemaining(data.closesAt)}.`
+                : done);
         } catch (err) {
             button.disabled = false;
-            pollAlert(err.message || 'Could not extend the poll', 'error');
+            pollAlert(err.message || `Could not ${way} the poll`, 'error');
         }
 
         // Either way: on success the card is out of date, and a refusal is usually because the list was, so redraw from what the server holds

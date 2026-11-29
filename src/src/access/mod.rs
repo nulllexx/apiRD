@@ -86,7 +86,7 @@ pub enum Permission {
     SeasonEnd,
     /// Create and edit season archive records by hand.
     SeasonArchives,
-    /// Open, extend, end and delete polls.
+    /// Open, extend, shorten, end and delete polls.
     PollsManage,
     /// Edit the AI group chat's pop-up prompt.
     ChatPromptManage,
@@ -182,7 +182,7 @@ impl Permission {
                 "End the season: publish the world and mods as a download and record the archive"
             }
             Permission::SeasonArchives => "Create and edit season archive records",
-            Permission::PollsManage => "Open, extend, end and delete polls",
+            Permission::PollsManage => "Open, extend, shorten, end and delete polls",
             Permission::ChatPromptManage => "Edit the AI group chat pop-up",
             Permission::WikiEdit => "Edit the history wiki",
             Permission::McpAccess => {
