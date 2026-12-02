@@ -68,6 +68,12 @@ function buildPage() {
     el('ol', 'seasonJobStages', job);
     el('ul', 'seasonJobNotes', job);
 
+    const launch = el('section', 'seasonLaunch', doc.body, { hidden: true });
+    for (const id of ['seasonLaunchTitle', 'seasonLaunchDetail', 'seasonLaunchError']) el('p', id, launch);
+    el('input', 'seasonLaunchAt', launch);
+    for (const id of ['seasonLaunchSave', 'seasonLaunchClear']) el('button', id, launch);
+    el('span', 'seasonLaunchStartLabel', el('button', 'seasonLaunchStart', launch));
+
     const overlay = el('div', 'seasonEndOverlay');
     for (const id of ['seasonEndTitle', 'seasonEndLoading', 'seasonEndError', 'seasonEndModsLabel']) el('p', id, overlay);
     const body = el('div', 'seasonEndBody', overlay, { hidden: true });
@@ -75,7 +81,11 @@ function buildPage() {
     el('ul', 'seasonEndMods', body);
     el('ul', 'seasonEndProblems', body);
     for (const id of ['seasonEndStarted', 'seasonEndEnded', 'seasonEndInfo', 'seasonEndAck',
-                      'seasonEndNextSeason', 'seasonEndNextTheme', 'seasonEndSeed']) el('input', id, body);
+                      'seasonEndNextSeason', 'seasonEndNextTheme', 'seasonEndSeed',
+                      'seasonEndStartNow', 'seasonEndStartLater']) el('input', id, body);
+    const startAt = el('div', 'seasonEndStartAtBox', body, { hidden: true });
+    el('input', 'seasonEndStartAt', startAt);
+    el('small', 'seasonEndStartAtProblem', startAt);
     for (const id of ['seasonEndSeedHint', 'seasonEndAckText']) el('span', id, body);
     el('button', 'seasonEndCancel', overlay);
     el('button', 'seasonEndConfirm', overlay);
@@ -96,6 +106,8 @@ function setup(fetchImpl = () => json({ archives: [] }), { permissions = null } 
         formatBytes: (n) => `${n} B`,
         formatWhen: (iso) => `when(${iso})`,
         fetch: async (url, init = {}) => { sent.push({ url, init }); return fetchImpl(url, init); },
+        asked: [],
+        ask: async (opts) => { ctx.asked.push(opts); return ctx.answer !== false; },
     };
     ctx.globalThis = ctx;
     vm.createContext(ctx);
@@ -301,4 +313,132 @@ test('progress shows the stage, bytes and stages, then the results', () => {
     assert.deepEqual(doc.getElementById('seasonJobStages').querySelectorAll('li').map(li => li.className),
         ['done', 'failed', 'pending', 'pending', 'pending', 'pending']);
     assert.match(doc.getElementById('seasonJobResult').textContent, /couldn't be paused/);
+});
+
+test('End season can leave the server stopped until a set time', async () => {
+    const { doc, sent, run } = setup((url, init) => {
+        if (url.endsWith('/current')) return json(plan());
+        if (init.method === 'POST') return json({ season: 9, state: 'running', stage_index: 0, stages: ['Check'], percent: 1 });
+        return json({ job: null });
+    });
+    await run('openSeasonEnd()');
+    assert.equal(doc.getElementById('seasonEndStartNow').checked, true, 'starting straight away is the default');
+    assert.equal(doc.getElementById('seasonEndStartAtBox').hidden, true);
+    assert.match(doc.getElementById('seasonEndAckText').textContent, /the server starts on a new world/);
+    doc.getElementById('seasonEndAck').checked = true;
+    doc.getElementById('seasonEndNextTheme').value = 'Glacier';
+
+    doc.getElementById('seasonEndStartNow').checked = false;
+    doc.getElementById('seasonEndStartLater').checked = true;
+    run('updateSeasonStart()');
+    assert.equal(doc.getElementById('seasonEndStartAtBox').hidden, false);
+    assert.match(doc.getElementById('seasonEndAckText').textContent, /stays stopped until you start it from this page/);
+    assert.match(doc.getElementById('seasonEndConfirm').textContent, /start later/);
+    assert.equal(doc.getElementById('seasonEndConfirm').disabled, false, 'no time means starting by hand');
+
+    doc.getElementById('seasonEndStartAt').value = '2001-01-01T10:00';
+    run('updateSeasonStart()');
+    assert.equal(doc.getElementById('seasonEndConfirm').disabled, true, 'not a time already gone');
+    assert.match(doc.getElementById('seasonEndStartAtProblem').textContent, /future/);
+
+    const local = '2099-06-01T18:30';
+    doc.getElementById('seasonEndStartAt').value = local;
+    run('updateSeasonStart()');
+    assert.equal(doc.getElementById('seasonEndConfirm').disabled, false);
+    assert.equal(doc.getElementById('seasonEndStartAtProblem').textContent, '');
+    assert.match(doc.getElementById('seasonEndAckText').textContent, /stays stopped until when\(2099-06-01T\d\d:30:00\.000Z\), then starts/);
+    await run('confirmSeasonEnd()');
+    const body = JSON.parse(sent.find(s => s.init.method === 'POST').init.body);
+    assert.equal(body.start_later, true);
+    assert.equal(body.start_at, new Date(local).toISOString(), 'local time, sent as UTC');
+});
+
+test('starting straight away sends no start time', async () => {
+    const { doc, sent, run } = setup((url, init) => url.endsWith('/current') ? json(plan()) : json({ season: 9, state: 'running' }));
+    await run('openSeasonEnd()');
+    doc.getElementById('seasonEndAck').checked = true;
+    doc.getElementById('seasonEndNextTheme').value = 'Glacier';
+    doc.getElementById('seasonEndStartAt').value = '2099-06-01T18:30';
+    run('updateSeasonStart()');
+    await run('confirmSeasonEnd()');
+    const body = JSON.parse(sent.find(s => s.init.method === 'POST').init.body);
+    assert.deepEqual([body.start_later, body.start_at], [false, null]);
+});
+
+test('a season already waiting to start blocks ending another', async () => {
+    const { doc, run } = setup(() => json(plan({ waiting_season: 10 })));
+    await run('openSeasonEnd()');
+    doc.getElementById('seasonEndAck').checked = true;
+    doc.getElementById('seasonEndNextTheme').value = 'Glacier';
+    run('updateSeasonConfirm()');
+    assert.equal(doc.getElementById('seasonEndConfirm').disabled, true);
+    assert.match(doc.getElementById('seasonEndProblems').textContent, /Season 10 is set up and waiting to start/);
+});
+
+const waiting = (over = {}) => Object.assign({
+    season: 10, theme: '<b>Glacier</b>', ended_season: 9, start_at: '2099-06-01T16:30:00Z',
+    scheduled_by: 'bako', scheduled_at: '2026-12-01T10:00:00Z', last_error: null,
+}, over);
+
+test('a waiting season shows when it starts, and can be rescheduled or started now', async () => {
+    const { doc, sent, run, ctx } = setup((url, init) => {
+        if (url.endsWith('/end/status')) return json({ job: null, launch: waiting(), launch_error: null, launch_starting: false });
+        if (init.method === 'PUT') return json({ launch: waiting({ start_at: JSON.parse(init.body).start_at }) });
+        if (init.method === 'POST') return json({ starting: true }, 202);
+        return json({ archives: [] });
+    });
+    await run('refreshSeasonJob()');
+    const box = doc.getElementById('seasonLaunch');
+    assert.equal(box.hidden, false);
+    assert.equal(doc.getElementById('seasonLaunchTitle').textContent, 'Season 10 (<b>Glacier</b>) starts when(2099-06-01T16:30:00Z)');
+    assert.equal(box.querySelectorAll('b').length, 0, 'the theme is text');
+    assert.match(doc.getElementById('seasonLaunchDetail').textContent, /Season 9 is archived.*Scheduled by bako/);
+    assert.equal(doc.getElementById('seasonLaunchStartLabel').textContent, 'Start season 10 now');
+    assert.equal(doc.getElementById('seasonLaunchClear').hidden, false);
+
+    doc.getElementById('seasonLaunchAt').value = '2001-01-01T00:00';
+    await run('saveSeasonLaunch(false)');
+    assert.equal(sent.filter(s => s.init.method === 'PUT').length, 0, 'a past time is caught first');
+    assert.match(doc.getElementById('seasonLaunchError').textContent, /future/);
+
+    doc.getElementById('seasonLaunchAt').value = '2099-07-01T12:00';
+    await run('saveSeasonLaunch(false)');
+    let put = sent.find(s => s.init.method === 'PUT');
+    assert.equal(put.url, '/api/admin/season/launch');
+    assert.equal(put.init.headers['X-RD-Panel'], '1');
+    assert.equal(JSON.parse(put.init.body).start_at, new Date('2099-07-01T12:00').toISOString());
+
+    await run('saveSeasonLaunch(true)');
+    put = sent.filter(s => s.init.method === 'PUT')[1];
+    assert.deepEqual(JSON.parse(put.init.body), { start_at: null }, 'start by hand instead');
+    assert.match(doc.getElementById('seasonLaunchTitle').textContent, /waiting to be started/);
+    assert.equal(doc.getElementById('seasonLaunchClear').hidden, true);
+
+    ctx.answer = false;
+    await run('startSeasonLaunch()');
+    assert.equal(sent.filter(s => s.init.method === 'POST').length, 0, 'not without confirming');
+    ctx.answer = true;
+    await run('startSeasonLaunch()');
+    assert.match(ctx.asked[1].title, /Start season 10 now/);
+    assert.equal(sent.find(s => s.init.method === 'POST').url, '/api/admin/season/launch/start');
+    assert.equal(doc.getElementById('seasonLaunchStart').disabled, true, 'once is enough');
+});
+
+test('a failed start is shown, and the card goes once the season has started', async () => {
+    let status = { job: null, launch: waiting({ start_at: null, last_error: 'The server couldn\'t be started (No such container)' }), launch_starting: false };
+    const { doc, run } = setup(() => json(status));
+    await run('refreshSeasonJob()');
+    assert.match(doc.getElementById('seasonLaunchError').textContent, /last start failed.*No such container/);
+    status = { job: null, launch: null, launch_starting: false };
+    await run('refreshSeasonJob()');
+    assert.equal(doc.getElementById('seasonLaunch').hidden, true);
+});
+
+test('an unreadable start file still offers Start, and nothing else', async () => {
+    const { doc, run } = setup(() => json({ job: null, launch: null, launch_error: 'the new season\'s start file can\'t be read (EOF)' }));
+    await run('refreshSeasonJob()');
+    assert.equal(doc.getElementById('seasonLaunch').hidden, false);
+    assert.match(doc.getElementById('seasonLaunchDetail').textContent, /can't be read.*refused/);
+    assert.equal(doc.getElementById('seasonLaunchStart').disabled, false);
+    assert.equal(doc.getElementById('seasonLaunchSave').disabled, true);
 });

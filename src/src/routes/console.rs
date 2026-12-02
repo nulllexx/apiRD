@@ -275,6 +275,11 @@ pub(crate) async fn queue_power_action(
             "A season is being ended; the server is started again when that finishes".to_string(),
         ));
     }
+    // A new season set up to start later: nothing but its own start may
+    // bring the server up, or the season begins early.
+    if let Some(why) = crate::season::launch::power_refusal(&state.config.season_launch_path).await {
+        return Err(AppError::Conflict(why));
+    }
 
     log::info!("console power action by {}: {}", username, action.as_str());
 

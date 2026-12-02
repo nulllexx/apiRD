@@ -1111,7 +1111,14 @@
         #archiveMods td:last-child { width: 1%; }
         #archiveMods td button { margin: 0; padding: 4px 8px; }
         .archive-actions { display: flex; gap: 8px; }
-        #archiveEditor[hidden], #seasonJob[hidden] { display: none !important; }
+        #archiveEditor[hidden], #seasonJob[hidden], #seasonLaunch[hidden] { display: none !important; }
+        #seasonLaunch { padding: 18px 20px; }
+        #seasonLaunchDetail { margin: 6px 0 10px; color: var(--text-muted) !important; font-size: 0.88rem; }
+        #seasonLaunchControls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+        #seasonLaunchControls .form-group { margin: 0; }
+        #seasonLaunchControls input { margin: 0; }
+        #seasonLaunchControls .spacer { flex: 1; }
+        #seasonEndStartAtBox { margin: 6px 0 0 24px; }
 
         /* Item tooltip, drawn the way the game draws one.
 
@@ -2739,6 +2746,25 @@
                 fields; add records for old seasons or fix typos here.
             </p>
 
+            <!-- A new season set up by End season and waiting to start. -->
+            <section id="seasonLaunch" class="card" hidden aria-live="polite">
+                <strong id="seasonLaunchTitle"></strong>
+                <p id="seasonLaunchDetail"></p>
+                <p id="seasonLaunchError" class="archive-error" role="alert" style="display: none;"></p>
+                <div id="seasonLaunchControls">
+                    <div class="form-group">
+                        <label for="seasonLaunchAt">Start at <span class="poll-optional">(your local time)</span></label>
+                        <input type="datetime-local" id="seasonLaunchAt" class="form-control">
+                    </div>
+                    <button type="button" id="seasonLaunchSave">Save time</button>
+                    <button type="button" id="seasonLaunchClear">Start by hand instead</button>
+                    <span class="spacer"></span>
+                    <button type="button" id="seasonLaunchStart" class="btn-danger">
+                        <i class="fas fa-play" aria-hidden="true"></i> <span id="seasonLaunchStartLabel">Start now</span>
+                    </button>
+                </div>
+            </section>
+
             <section id="seasonJob" class="card" hidden aria-live="polite">
                 <div id="seasonJobHead">
                     <strong id="seasonJobTitle"></strong>
@@ -3156,6 +3182,17 @@
                 <input type="text" id="seasonEndSeed" class="form-control" maxlength="64" autocomplete="off"
                        spellcheck="false" placeholder="Leave empty for a random seed" aria-describedby="seasonEndSeedHint">
                 <small id="seasonEndSeedHint" class="season-end-hint"></small>
+            </div>
+            <div class="form-group" role="radiogroup" aria-labelledby="seasonEndStartLabel">
+                <label id="seasonEndStartLabel">Start the new season</label>
+                <label class="poll-check"><input type="radio" name="seasonEndStart" id="seasonEndStartNow" checked><span>As soon as the new world is set up</span></label>
+                <label class="poll-check"><input type="radio" name="seasonEndStart" id="seasonEndStartLater"><span>Later &mdash; keep the server stopped until then</span></label>
+                <div id="seasonEndStartAtBox" hidden>
+                    <label for="seasonEndStartAt">Start at <span class="poll-optional">(optional)</span></label>
+                    <input type="datetime-local" id="seasonEndStartAt" class="form-control" aria-describedby="seasonEndStartAtHint">
+                    <small id="seasonEndStartAtHint" class="season-end-hint">Your local time. Leave it empty to start the server yourself from this page.</small>
+                    <small id="seasonEndStartAtProblem" class="archive-error" role="alert" style="display: none;"></small>
+                </div>
             </div>
             <p id="seasonEndAckText" class="season-end-warning"></p>
             <label class="poll-check">
@@ -7062,6 +7099,7 @@
     const archiveForm = document.getElementById('archiveForm');
     const archiveModsBody = document.querySelector('#archiveMods tbody');
     const seasonJobBox = document.getElementById('seasonJob');
+    const seasonLaunchBox = document.getElementById('seasonLaunch');
     const seasonEndOverlay = document.getElementById('seasonEndOverlay');
 
     let archivesInited = false;
@@ -7071,6 +7109,9 @@
     let seasonJobTimer = null;
     let seasonJobState = null;
     let seasonEndFocus = null;
+    /* The new season waiting to start, as /end/status last reported it. */
+    let seasonLaunch = null;
+    let seasonLaunchStarting = false;
 
     const byId = (id) => document.getElementById(id);
 
@@ -7347,6 +7388,7 @@
         if (plan.record_exists) problems.push(`Season ${plan.season} already has an archive record.`);
         if (!plan.enough_space) problems.push(`Not enough free disk space: the zip may need up to ${formatBytes(plan.bytes)}.`);
         if (plan.server_state === 'unknown') problems.push('Server control isn\'t reporting whether the server is running, so it can\'t be stopped and restarted safely.');
+        if (plan.waiting_season) problems.push(`Season ${plan.waiting_season} is set up and waiting to start. Start it before ending another season.`);
         return problems;
     }
 
@@ -7358,7 +7400,59 @@
             || !byId('seasonEndAck').checked
             || !byId('seasonEndEnded').value
             || !(Number(byId('seasonEndNextSeason').value) > seasonPlan.season)
-            || !byId('seasonEndNextTheme').value.trim();
+            || !byId('seasonEndNextTheme').value.trim()
+            || seasonStartProblem() !== '';
+    }
+
+    /* `datetime-local` gives the person's local time without a zone; Date
+       reads it as local, and the server gets it as UTC. Empty is null. */
+    function localToIso(value) {
+        if (!value) return null;
+        const when = new Date(value);
+        return isNaN(when.getTime()) ? undefined : when.toISOString();
+    }
+
+    function isoToLocal(iso) {
+        if (!iso) return '';
+        const when = new Date(iso);
+        if (isNaN(when.getTime())) return '';
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())}T${pad(when.getHours())}:${pad(when.getMinutes())}`;
+    }
+
+    /* Why the chosen start time won't do, or '' if it will. */
+    function startTimeProblem(value) {
+        const iso = localToIso(value);
+        if (iso === undefined) return 'That start time isn\'t a valid date and time.';
+        if (iso && new Date(iso).getTime() <= Date.now()) return 'The start time has to be in the future.';
+        return '';
+    }
+
+    function seasonStartProblem() {
+        return byId('seasonEndStartLater').checked ? startTimeProblem(byId('seasonEndStartAt').value) : '';
+    }
+
+    /* The acknowledgement and button say what will happen to the server. */
+    function updateSeasonStart() {
+        const later = byId('seasonEndStartLater').checked;
+        byId('seasonEndStartAtBox').hidden = !later;
+        const at = later ? localToIso(byId('seasonEndStartAt').value) : null;
+        const plan = seasonPlan;
+        if (plan) {
+            const worlds = plan.worlds || [];
+            const kept = (plan.kept_worlds || []).length ? ` ${plan.kept_worlds.join(', ')} ${plan.kept_worlds.length === 1 ? 'is' : 'are'} kept.` : '';
+            const dims = (plan.dimensions || []).length ? ` (with ${plan.dimensions.length === 1 ? 'the dimension' : 'the dimensions'} inside it)` : '';
+            const then = !later ? 'the server starts on a new world'
+                : at ? `the server stays stopped until ${formatWhen(at)}, then starts on a new world`
+                : 'the server stays stopped until you start it from this page';
+            byId('seasonEndAckText').textContent =
+                `The server is stopped while the world is zipped. Then ${worlds.join(', ')}${dims} ${worlds.length === 1 ? 'is' : 'are'} deleted ` +
+                `and ${then}. Players lose their inventories and progress.${kept}`;
+        }
+        const confirm = byId('seasonEndConfirm');
+        if (confirm) confirm.textContent = later ? 'End season and reset world, start later' : 'End season and reset world';
+        showError(byId('seasonEndStartAtProblem'), seasonStartProblem());
+        updateSeasonConfirm();
     }
 
     function todayIso() {
@@ -7410,11 +7504,7 @@
         byId('seasonEndSeedHint').textContent = plan.current_seed
             ? `This season's seed was ${plan.current_seed}.`
             : 'This season has a random seed.';
-        const kept = (plan.kept_worlds || []).length ? ` ${plan.kept_worlds.join(', ')} ${plan.kept_worlds.length === 1 ? 'is' : 'are'} kept.` : '';
-        const dims = (plan.dimensions || []).length ? ` (with ${plan.dimensions.length === 1 ? 'the dimension' : 'the dimensions'} inside it)` : '';
-        byId('seasonEndAckText').textContent =
-            `The server is stopped while the world is zipped. Then ${(plan.worlds || []).join(', ')}${dims} ${(plan.worlds || []).length === 1 ? 'is' : 'are'} deleted ` +
-            `and the server starts on a new world. Players lose their inventories and progress.${kept}`;
+        updateSeasonStart();
         const problems = byId('seasonEndProblems');
         problems.textContent = '';
         for (const problem of seasonProblems(plan)) {
@@ -7436,8 +7526,11 @@
         byId('seasonEndStarted').value = '';
         byId('seasonEndEnded').value = todayIso();
         byId('seasonEndInfo').value = '';
+        byId('seasonEndStartNow').checked = true;
+        byId('seasonEndStartLater').checked = false;
+        byId('seasonEndStartAt').value = '';
         showError(byId('seasonEndError'), '');
-        updateSeasonConfirm();
+        updateSeasonStart();
         byId('seasonEndCancel').focus();
         try {
             const plan = await seasonFetch(`${SEASON_API}/current`);
@@ -7474,7 +7567,9 @@
                 additional_info: byId('seasonEndInfo').value,
                 next_season: Number(byId('seasonEndNextSeason').value),
                 next_theme: byId('seasonEndNextTheme').value.trim(),
-                seed: byId('seasonEndSeed').value.trim() || null
+                seed: byId('seasonEndSeed').value.trim() || null,
+                start_later: byId('seasonEndStartLater').checked,
+                start_at: byId('seasonEndStartLater').checked ? localToIso(byId('seasonEndStartAt').value) : null
             });
             closeSeasonEnd();
             renderSeasonJob(job);
@@ -7559,6 +7654,9 @@
         clearTimeout(seasonJobTimer);
         seasonJobTimer = null;
         if (job && job.state === 'running') seasonJobTimer = setTimeout(refreshSeasonJob, 1000);
+        else if (seasonLaunchStarting) seasonJobTimer = setTimeout(refreshSeasonJob, 2000);
+        // Slowly while a season waits, so the card notices the scheduled start.
+        else if (seasonLaunch) seasonJobTimer = setTimeout(refreshSeasonJob, 30000);
     }
 
     async function refreshSeasonJob() {
@@ -7566,10 +7664,80 @@
         try {
             const data = await seasonFetch(`${SEASON_API}/end/status`);
             if (data.job) renderSeasonJob(data.job);
+            renderSeasonLaunch(data);
             scheduleSeasonPoll(data.job);
         } catch (_) {
             // A blip in polling should not end it while a job may be running.
-            if (seasonJobState === 'running') seasonJobTimer = setTimeout(refreshSeasonJob, 3000);
+            if (seasonJobState === 'running' || seasonLaunch) seasonJobTimer = setTimeout(refreshSeasonJob, 3000);
+        }
+    }
+
+    /* --- A new season waiting to start */
+
+    function renderSeasonLaunch(data) {
+        if (!seasonLaunchBox) return;
+        const launch = data && data.launch;
+        const damaged = data && data.launch_error;
+        seasonLaunch = launch || (damaged ? { damaged: true } : null);
+        seasonLaunchStarting = !!(data && data.launch_starting);
+        seasonLaunchBox.hidden = !seasonLaunch;
+        if (!seasonLaunch) return;
+
+        const title = byId('seasonLaunchTitle');
+        const detail = byId('seasonLaunchDetail');
+        if (damaged) {
+            title.textContent = 'A new season may be waiting to start';
+            detail.textContent = `${damaged}. Power actions are refused until it is started.`;
+        } else {
+            title.textContent = seasonLaunchStarting ? `Season ${launch.season} (${launch.theme}) is starting…`
+                : launch.start_at ? `Season ${launch.season} (${launch.theme}) starts ${formatWhen(launch.start_at)}`
+                : `Season ${launch.season} (${launch.theme}) is waiting to be started`;
+            detail.textContent = `Season ${launch.ended_season} is archived and the new world is set up. ` +
+                'The server stays stopped until then, and the Console\'s power buttons are refused. ' +
+                `${launch.start_at ? 'Scheduled' : 'Left to start by hand'} by ${launch.scheduled_by}, ${formatWhen(launch.scheduled_at)}.`;
+        }
+        showError(byId('seasonLaunchError'), launch && launch.last_error ? `The last start failed: ${launch.last_error}` : '');
+        byId('seasonLaunchStartLabel').textContent = launch ? `Start season ${launch.season} now` : 'Start now';
+        const at = byId('seasonLaunchAt');
+        // Not while someone is typing a new time into it.
+        if (document.activeElement !== at) at.value = launch ? isoToLocal(launch.start_at) : '';
+        for (const id of ['seasonLaunchAt', 'seasonLaunchSave', 'seasonLaunchClear', 'seasonLaunchStart']) {
+            byId(id).disabled = seasonLaunchStarting || (!!damaged && id !== 'seasonLaunchStart');
+        }
+        byId('seasonLaunchClear').hidden = !(launch && launch.start_at);
+    }
+
+    async function saveSeasonLaunch(clear) {
+        const value = clear ? '' : byId('seasonLaunchAt').value;
+        const problem = clear ? '' : (value ? startTimeProblem(value) : 'Choose a start time, or use Start now.');
+        showError(byId('seasonLaunchError'), problem);
+        if (problem) return;
+        try {
+            const data = await seasonWrite(`${SEASON_API}/launch`, 'PUT', { start_at: localToIso(value) });
+            renderSeasonLaunch({ launch: data.launch });
+            scheduleSeasonPoll(null);
+        } catch (err) {
+            showError(byId('seasonLaunchError'), err.message || 'Could not save the time');
+        }
+    }
+
+    async function startSeasonLaunch() {
+        const season = seasonLaunch && seasonLaunch.season;
+        const ok = await ask({
+            title: season ? `Start season ${season} now?` : 'Start the new season now?',
+            body: 'The server starts and generates the new world. Players can join as soon as it is up.',
+            confirmLabel: 'Start now',
+            danger: true
+        });
+        if (!ok) return;
+        showError(byId('seasonLaunchError'), '');
+        try {
+            await seasonWrite(`${SEASON_API}/launch/start`, 'POST', {});
+            seasonLaunchStarting = true;
+            for (const id of ['seasonLaunchAt', 'seasonLaunchSave', 'seasonLaunchClear', 'seasonLaunchStart']) byId(id).disabled = true;
+            scheduleSeasonPoll(null);
+        } catch (err) {
+            showError(byId('seasonLaunchError'), err.message || 'Could not start the server');
         }
     }
 
@@ -7600,6 +7768,17 @@
                 if (el) el.addEventListener('input', updateSeasonConfirm);
                 if (el) el.addEventListener('change', updateSeasonConfirm);
             }
+            for (const id of ['seasonEndStartNow', 'seasonEndStartLater', 'seasonEndStartAt']) {
+                const el = byId(id);
+                if (el) el.addEventListener('input', updateSeasonStart);
+                if (el) el.addEventListener('change', updateSeasonStart);
+            }
+            const launchSave = byId('seasonLaunchSave');
+            if (launchSave) launchSave.addEventListener('click', () => saveSeasonLaunch(false));
+            const launchClear = byId('seasonLaunchClear');
+            if (launchClear) launchClear.addEventListener('click', () => saveSeasonLaunch(true));
+            const launchStart = byId('seasonLaunchStart');
+            if (launchStart) launchStart.addEventListener('click', startSeasonLaunch);
             const endCancel = byId('seasonEndCancel');
             if (endCancel) endCancel.addEventListener('click', closeSeasonEnd);
             const endConfirm = byId('seasonEndConfirm');

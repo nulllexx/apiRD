@@ -91,6 +91,11 @@ pub struct AppConfig {
     /// built-in ones (`season-override.json`). Written by "End season" for the
     /// season that follows.
     pub season_override_path: String,
+    /// The next season's start, while "End season" has left the server stopped
+    /// for it to start later (`season-launch.json`). Absent the rest of the
+    /// time. Kept with the API's own data so it survives a restart of either
+    /// container.
+    pub season_launch_path: String,
     /// Season archive records, served by the website at `/archives/`.
     pub archives_dir: String,
     pub media_path: String,
@@ -258,6 +263,10 @@ impl AppConfig {
             season_override_path: optional(
                 "SEASON_OVERRIDE_PATH",
                 "/mcserver/plugins/ServerSideUtils/season-override.json",
+            ),
+            season_launch_path: optional(
+                "SEASON_LAUNCH_PATH",
+                "/home/useradmin/api/mainapi/data/season-launch.json",
             ),
             archives_dir: optional("ARCHIVES_DIR", "/usr/share/nginx/html/archives"),
             media_path: optional("MEDIA_PATH", "C:/server/media"),

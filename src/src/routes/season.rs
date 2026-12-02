@@ -6,6 +6,7 @@
 //! console audit log.
 
 use actix_web::{web, HttpRequest, HttpResponse};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::access::perm;
@@ -14,7 +15,8 @@ use crate::error::AppError;
 use crate::middleware::permission::Require;
 use crate::routes::console::{audit_or_refuse, require_panel_request};
 use crate::season::archive::{ArchiveInput, ArchiveStore};
-use crate::season::end;
+use crate::season::end::{self, StartWhen};
+use crate::season::launch;
 use crate::AppState;
 
 fn store(state: &AppState) -> ArchiveStore {
@@ -68,13 +70,19 @@ async fn end_season(
     // Everything that can be checked before anything long starts.
     let next = request.validate().map_err(AppError::BadRequest)?;
 
-    let job = end::begin(request.season, &admin.username)
+    let start_later = next.start != StartWhen::Now;
+    let job = end::begin(request.season, &admin.username, start_later)
         .ok_or_else(|| AppError::Conflict("A season is already being ended".to_string()))?;
+    let when = match next.start {
+        StartWhen::Now => String::new(),
+        StartWhen::Later(None) => " later, by hand".to_string(),
+        StartWhen::Later(Some(at)) => format!(" at {}", at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    };
     let record = match audit_or_refuse(
         &state,
         &admin,
         Kind::Season,
-        &format!("end season {} and start season {}", request.season, next.season),
+        &format!("end season {} and start season {}{when}", request.season, next.season),
         None,
     )
     .await
@@ -104,9 +112,82 @@ async fn end_season(
     Ok(HttpResponse::Accepted().json(progress))
 }
 
-/// GET /api/admin/season/end/status -- the running job, or the last one.
-async fn end_status(_admin: Require<perm::SeasonEnd>) -> Result<HttpResponse, AppError> {
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "job": end::current() })))
+/// GET /api/admin/season/end/status -- the running job, or the last one,
+/// and the new season waiting to start, if there is one.
+async fn end_status(
+    state: web::Data<AppState>,
+    _admin: Require<perm::SeasonEnd>,
+) -> Result<HttpResponse, AppError> {
+    let (waiting, waiting_error) = match launch::read(&state.config.season_launch_path).await {
+        Ok(w) => (w, None),
+        Err(e) => (None, Some(e)),
+    };
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "job": end::current(),
+        "launch": waiting,
+        "launch_error": waiting_error,
+        "launch_starting": launch::is_starting(),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScheduleBody {
+    /// When to start; `null` waits for someone to start it.
+    start_at: Option<DateTime<Utc>>,
+}
+
+/// PUT /api/admin/season/launch -- change when the waiting season starts.
+async fn reschedule_launch(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    admin: Require<perm::SeasonEnd>,
+    body: web::Json<ScheduleBody>,
+) -> Result<HttpResponse, AppError> {
+    require_panel_request(&req)?;
+    let at = body.into_inner().start_at;
+    if let Some(at) = at {
+        launch::check_start_at(at, Utc::now()).map_err(AppError::BadRequest)?;
+    }
+    let what = match at {
+        Some(at) => format!("schedule the new season's start for {}", at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        None => "unschedule the new season's start".to_string(),
+    };
+    let record = audit_or_refuse(&state, &admin, Kind::Season, &what, None).await?;
+    let result = launch::reschedule(&state, at, &admin.username).await;
+    let (outcome, detail) = match &result {
+        Ok(_) => (Outcome::Ok, None),
+        Err(e) => (Outcome::Failed, Some(e.as_str())),
+    };
+    audit::finish(&state.pool, &state.console.audit, record, outcome, detail).await;
+    let saved = result.map_err(AppError::Conflict)?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "launch": saved })))
+}
+
+/// POST /api/admin/season/launch/start -- start the waiting season now.
+/// Answers once the start is under way; the outcome is at `/end/status`.
+async fn start_launch(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    admin: Require<perm::SeasonEnd>,
+) -> Result<HttpResponse, AppError> {
+    require_panel_request(&req)?;
+    if launch::is_starting() {
+        return Err(AppError::Conflict("The new season is already starting".to_string()));
+    }
+    match launch::read(&state.config.season_launch_path).await {
+        Ok(None) => return Err(AppError::Conflict("No season is waiting to start".to_string())),
+        // A damaged file is exactly what Start is for.
+        Ok(Some(_)) | Err(_) => {}
+    }
+    let worker = state.clone();
+    let by = admin.username.clone();
+    actix_web::rt::spawn(async move {
+        if let Err(e) = launch::start(&worker, launch::Trigger::Person(by)).await {
+            log::error!("season: starting the new season failed: {e}");
+        }
+    });
+    Ok(HttpResponse::Accepted().json(serde_json::json!({ "starting": true })))
 }
 
 /// GET /api/admin/season/archives
@@ -200,6 +281,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/current", web::get().to(current))
             .route("/end", web::post().to(end_season))
             .route("/end/status", web::get().to(end_status))
+            .route("/launch", web::put().to(reschedule_launch))
+            .route("/launch/start", web::post().to(start_launch))
             .route("/archives", web::get().to(list_archives))
             // One resource for both methods: a second one on the same path
             // would never be reached, the first answering 405 instead.

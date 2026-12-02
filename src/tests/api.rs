@@ -2674,8 +2674,8 @@ async fn the_end_season_job_runs_without_a_database() {
         "next_season": 13, "next_theme": "Glacier", "seed": "-4172144997902289642"
     }))
     .unwrap();
-    let job = api_rd::season::end::begin(12, "tester").expect("no job running");
-    assert!(api_rd::season::end::begin(12, "other").is_none(), "one job at a time");
+    let job = api_rd::season::end::begin(12, "tester", false).expect("no job running");
+    assert!(api_rd::season::end::begin(12, "other", false).is_none(), "one job at a time");
     assert!(api_rd::season::end::is_running());
     api_rd::season::end::run(state.clone(), job.clone(), request, "tester".into()).await;
     sidecar.abort();
@@ -2733,12 +2733,204 @@ async fn the_end_season_job_runs_without_a_database() {
         "next_season": 13, "next_theme": "Glacier"
     }))
     .unwrap();
-    let job = api_rd::season::end::begin(12, "tester").unwrap();
+    let job = api_rd::season::end::begin(12, "tester", false).unwrap();
     api_rd::season::end::run(state.clone(), job.clone(), again, "tester".into()).await;
     let p = job.lock().unwrap().clone();
     assert_eq!(p.state, "failed");
     assert_eq!(seen.lock().unwrap().len(), 2, "no further stop or start");
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// "Start later": the season is archived and the new world set up exactly as
+/// before, but the server is left stopped, the wait is written down, and
+/// nothing else can start the server or end another season meanwhile.
+#[actix_web::test]
+async fn a_later_start_leaves_the_server_stopped_and_waiting() {
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
+    let base = std::env::temp_dir().join(format!("apird-season-later-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for dir in ["server/world/region", "server/mods", "server/plugins/ServerSideUtils", "content", "control", "data"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    std::fs::write(base.join("server/plugins/ServerSideUtils/season.json"), r#"{"season":12,"theme":"Ocean","minecraft":"1.21.1"}"#).unwrap();
+    std::fs::write(base.join("server/server.properties"), "level-name=world\n").unwrap();
+    std::fs::write(base.join("server/world/level.dat"), b"level").unwrap();
+    std::fs::write(base.join("server/world/region/r.0.0.mca"), vec![3u8; 1000]).unwrap();
+    std::fs::write(base.join("control/status"), "running\n").unwrap();
+    let (sidecar, seen) = fake_sidecar(base.join("control"));
+
+    let mut state = lazy_state();
+    let path = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    state.config.minecraft_server_dir = path("server");
+    state.config.mods_dir = path("server/mods");
+    state.config.season_info_path = path("server/plugins/ServerSideUtils/season.json");
+    state.config.season_override_path = path("server/plugins/ServerSideUtils/season-override.json");
+    state.config.server_properties_path = path("server/server.properties");
+    state.config.seasons_path = path("content");
+    state.config.archives_dir = path("archives");
+    state.config.control_dir = path("control");
+    // Its folder doesn't exist yet: writing the wait creates it.
+    state.config.season_launch_path = path("data/new/season-launch.json");
+    let state = web::Data::new(state);
+
+    let at = chrono::Utc::now() + chrono::Duration::days(3);
+    let request: api_rd::season::end::EndRequest = serde_json::from_value(serde_json::json!({
+        "season": 12, "started": null, "ended": "2026-12-01", "additional_info": "",
+        "next_season": 13, "next_theme": "Glacier", "start_later": true, "start_at": at
+    }))
+    .unwrap();
+    let job = api_rd::season::end::begin(12, "tester", true).expect("no job running");
+    api_rd::season::end::run(state.clone(), job.clone(), request, "tester".into()).await;
+
+    let p = job.lock().unwrap().clone();
+    assert_eq!(p.state, "done", "{:?} {:?}", p.error, p.notes);
+    assert_eq!(*seen.lock().unwrap(), ["stop"], "stopped, and not started again");
+    assert!(base.join("content/Season_12.zip").is_file());
+    assert!(!base.join("server/world").exists(), "the new world is set up all the same");
+    assert_eq!(p.stages.last().copied(), Some("Leaving the server stopped for the new season"));
+    assert!(p.notes.iter().any(|n| n.contains("stays stopped until")), "{:?}", p.notes);
+
+    let waiting = api_rd::season::launch::read(&state.config.season_launch_path).await.unwrap().expect("the wait is written");
+    assert_eq!((waiting.season, waiting.theme.as_str(), waiting.ended_season), (13, "Glacier", 12));
+    assert_eq!(waiting.start_at.map(|t| t.timestamp()), Some(at.timestamp()));
+    assert_eq!(waiting.scheduled_by, "tester");
+
+    // Every power action is refused while it waits...
+    let why = api_rd::season::launch::power_refusal(&state.config.season_launch_path).await.expect("refused");
+    assert!(why.contains("Season 13 hasn't started yet"), "{why}");
+    // ...and so is ending another season, before the server is touched.
+    std::fs::write(base.join("server/plugins/ServerSideUtils/season.json"), r#"{"season":13,"theme":"Glacier"}"#).unwrap();
+    std::fs::create_dir_all(base.join("server/world")).unwrap();
+    let plan = api_rd::season::end::plan(&state.config).unwrap();
+    assert_eq!(plan.waiting_season, Some(13), "the dialog shows it");
+    let again: api_rd::season::end::EndRequest = serde_json::from_value(serde_json::json!({
+        "season": 13, "started": null, "ended": null, "additional_info": "",
+        "next_season": 14, "next_theme": "Desert"
+    }))
+    .unwrap();
+    let job = api_rd::season::end::begin(13, "tester", false).unwrap();
+    api_rd::season::end::run(state.clone(), job.clone(), again, "tester".into()).await;
+    let p = job.lock().unwrap().clone();
+    assert_eq!(p.state, "failed");
+    assert!(p.error.as_deref().unwrap().contains("waiting to start"), "{:?}", p.error);
+    assert_eq!(seen.lock().unwrap().len(), 1, "no further stop or start");
+
+    sidecar.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A waiting season, from the panel: power actions are refused with the
+/// reason, its time can be changed, and Start (or the time coming) starts the
+/// server and ends the wait.
+#[actix_web::test]
+async fn a_waiting_season_is_started_from_the_panel_or_on_time() {
+    let Some(pool) = shared_pool().await else {
+        eprintln!("skipping a_waiting_season_is_started_from_the_panel_or_on_time: TEST_DATABASE_URL not set");
+        return;
+    };
+    let _serialized = DB_TEST_LOCK.lock().await;
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
+
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query(r"DELETE FROM users WHERE username LIKE 'launchtest\_%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM roles WHERE name LIKE 'launchtest-%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM console_audit WHERE username LIKE 'launchtest\_%'").execute(&pool).await.unwrap();
+    };
+    clean(pool.clone()).await;
+    sqlx::query("INSERT INTO users (id, username, password_hash) VALUES ('launchtest-id', 'launchtest_admin', 'x')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO roles (name, description, is_system) VALUES ('launchtest-admin', '', FALSE)")
+        .execute(&pool).await.unwrap();
+    for permission in ["season.end", "console.power"] {
+        sqlx::query("INSERT INTO role_permissions (role_id, permission) SELECT id, ? FROM roles WHERE name = 'launchtest-admin'")
+            .bind(permission).execute(&pool).await.unwrap();
+    }
+    grant_role(&pool, "launchtest-id", "launchtest-admin").await;
+
+    let base = std::env::temp_dir().join(format!("apird-season-launch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("control")).unwrap();
+    std::fs::write(base.join("control/status"), "false\n").unwrap();
+    let (sidecar, seen) = fake_sidecar(base.join("control"));
+    let mut state = test_state(pool.clone());
+    state.config.control_dir = base.join("control").to_string_lossy().into_owned();
+    state.config.season_launch_path = base.join("season-launch.json").to_string_lossy().into_owned();
+    let launch_path = state.config.season_launch_path.clone();
+    let waiting = api_rd::season::launch::Launch {
+        season: 13,
+        theme: "Glacier".into(),
+        ended_season: 12,
+        start_at: Some(chrono::Utc::now() + chrono::Duration::days(1)),
+        scheduled_by: "launchtest_admin".into(),
+        scheduled_at: chrono::Utc::now(),
+        last_error: None,
+    };
+    api_rd::season::launch::write(&launch_path, &waiting).await.unwrap();
+    let data = web::Data::new(state);
+    let app = test::init_service(App::new().app_data(data.clone()).configure(configure_api)).await;
+
+    let admin = session_cookie("launchtest_admin", "launchtest-id");
+    let call = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+        let req = match method {
+            "GET" => test::TestRequest::get(),
+            "PUT" => test::TestRequest::put(),
+            _ => test::TestRequest::post(),
+        }
+        .uri(uri)
+        .cookie(admin.clone())
+        .insert_header(("x-rd-panel", "1"));
+        match body {
+            Some(b) => req.set_json(b).to_request(),
+            None => req.to_request(),
+        }
+    };
+
+    let resp = test::call_service(&app, call("POST", "/api/admin/console/power/start", None)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "the console can't start it early");
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert!(body.to_string().contains("Season 13 hasn't started yet"), "{body}");
+
+    let resp = test::call_service(&app, call("GET", "/api/admin/season/end/status", None)).await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["launch"]["season"], 13);
+    assert_eq!(body["launch_starting"], false);
+
+    let past = chrono::Utc::now() - chrono::Duration::hours(1);
+    let resp = test::call_service(&app, call("PUT", "/api/admin/season/launch", Some(serde_json::json!({ "start_at": past })))).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "not in the past");
+    let resp = test::call_service(&app, call("PUT", "/api/admin/season/launch", Some(serde_json::json!({ "start_at": null })))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let saved = api_rd::season::launch::read(&launch_path).await.unwrap().unwrap();
+    assert_eq!(saved.start_at, None, "now waits to be started by hand");
+
+    let resp = test::call_service(&app, call("POST", "/api/admin/season/launch/start", None)).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        if api_rd::season::launch::read(&launch_path).await.unwrap().is_none() && !api_rd::season::launch::is_starting() {
+            break;
+        }
+        actix_web::rt::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(api_rd::season::launch::read(&launch_path).await.unwrap().is_none(), "the wait is over");
+    assert_eq!(*seen.lock().unwrap(), ["start"]);
+    let resp = test::call_service(&app, call("POST", "/api/admin/season/launch/start", None)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "nothing left to start");
+
+    // The scheduler's path: a time that has come starts the server.
+    std::fs::write(base.join("control/status"), "false\n").unwrap();
+    let due = api_rd::season::launch::Launch { start_at: Some(chrono::Utc::now() - chrono::Duration::seconds(1)), ..waiting };
+    api_rd::season::launch::write(&launch_path, &due).await.unwrap();
+    api_rd::season::launch::start(&data, api_rd::season::launch::Trigger::Schedule).await.unwrap();
+    assert!(api_rd::season::launch::read(&launch_path).await.unwrap().is_none());
+    assert_eq!(*seen.lock().unwrap(), ["start", "start"]);
+    let audited: Vec<(String,)> = sqlx::query_as("SELECT command FROM console_audit WHERE username = 'launchtest_admin' ORDER BY id")
+        .fetch_all(&pool).await.unwrap();
+    let audited: Vec<&str> = audited.iter().map(|(c,)| c.as_str()).collect();
+    assert!(audited.contains(&"start season 13") && audited.contains(&"start season 13 (scheduled)"), "{audited:?}");
+
+    sidecar.abort();
+    clean(pool).await;
     let _ = std::fs::remove_dir_all(&base);
 }
 

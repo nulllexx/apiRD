@@ -4,5 +4,6 @@
 
 pub mod archive;
 pub mod end;
+pub mod launch;
 pub mod mods;
 pub mod reset;

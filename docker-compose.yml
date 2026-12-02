@@ -40,12 +40,9 @@ services:
       # This MUST equal `rcon.password` in /home/useradmin/mcserver/server.properties.
       # That file is authoritative, and stays that way: the minecraft service
       # below sets SKIP_SERVER_PROPERTIES, so the image never rewrites it from
-      # environment variables. Setting an RCON password on that service would
-      # therefore change nothing about what the server accepts, which is why it
-      # no longer carries one.
-      #
-      # (Until recently the reason was different -- that service overrode the
-      # image's entrypoint entirely -- but the conclusion was the same.)
+      # environment variables. The minecraft service is handed the same value,
+      # but only so its own shutdown can connect (see RCON_PASSWORD there); it
+      # changes nothing about what the server accepts.
       #
       # Supplied by the deploy workflow's .env (secrets.RCON_PASSWORD). If it is
       # blank, compose warns and the console's command box reports
@@ -256,11 +253,29 @@ services:
       # overridden since day one, that step has never run -- the file on disk is
       # the only source of truth, and it stays that way.
       #
-      # RCON is configured in that same file (the panel talks to it on 29875),
-      # so there are deliberately no ENABLE_RCON / RCON_PASSWORD / RCON_PORT
-      # variables here. They would do nothing while this is set, and a variable
-      # that does nothing is worse than no variable.
+      # RCON itself is configured in that same file (the panel talks to it on
+      # 29875); nothing below changes it.
       SKIP_SERVER_PROPERTIES: "true"
+
+      # Where the image's rcon-cli connects -- NOT the server's RCON settings,
+      # which stay in server.properties. They have to match it anyway, because
+      # rcon-cli is how mc-server-runner stops the server: on SIGTERM it runs
+      # `rcon-cli stop` first and only falls back to typing `stop` on stdin.
+      #
+      # Without these, rcon-cli used the image's defaults (port 25575, a
+      # password the image made up), failed instantly, and the stdin fallback
+      # was never acted on. mc-server-runner then waited out STOP_DURATION and
+      # killed the server -- two minutes per stop, and no save on the way down:
+      #
+      #   Stopping with rcon-cli
+      #   Failed to stop using rcon-cli   {"error": "exit status 1"}
+      #   Sending 'stop' to Minecraft server...
+      #   Took too long, so killing server process
+      #
+      # The password is the API's (the deploy workflow's .env), which already
+      # has to equal rcon.password for the console to work.
+      RCON_PORT: "29875"
+      RCON_PASSWORD: "${RCON_PASSWORD}"
 
       # -Xms4G -Xmx4G, which is what start.sh passed.
       MEMORY: "4G"
