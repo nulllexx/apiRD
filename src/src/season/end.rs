@@ -21,9 +21,13 @@
 //!    undone if any of them cannot be moved, along with step 4), then deleted.
 //!    Other worlds -- an event hub, a test world -- are neither zipped nor
 //!    touched.
-//! 6. The server is started, and generates the new world -- or, if asked,
-//!    left stopped for the new season to start later, at a set time or from
-//!    the panel (see [`super::launch`]).
+//! 6. The server is started, and generates the new world -- unless the job is
+//!    standing in for a Stop, in which case it is left stopped and the next
+//!    Start brings up the new season.
+//!
+//! The job runs straight away, or at the next restart (see [`super::pending`]):
+//! then the server keeps running on the old world until it is restarted, and
+//! that restart -- scheduled, from the panel or from the API -- is this job.
 //!
 //! If anything fails after the server was stopped, it is started again.
 
@@ -32,11 +36,10 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use super::archive::{self, Archive, ArchiveStore, ModEntry, CONTENT_URL};
-use super::launch::{self, Launch};
 use super::mods::{read_mods, ModInfo};
 use super::reset::{self, SeasonOverride};
 use crate::config::AppConfig;
@@ -51,7 +54,7 @@ const COPY_BUFFER: usize = 1024 * 1024;
 /// How long the server gets to stop. The sidecar gives it 180 s before Docker
 /// kills it; this waits a little longer than that.
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
-pub(super) const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Highest season number accepted for the next season.
 const MAX_NEXT_SEASON: u32 = 100_000;
 
@@ -119,9 +122,8 @@ pub struct Plan {
     pub kept_worlds: Vec<String>,
     /// `running`, `stopped` or `unknown` (server control unavailable).
     pub server_state: &'static str,
-    /// A season already ended and set up, waiting for the server to start.
-    /// Another can't be ended until it has.
-    pub waiting_season: Option<u32>,
+    /// A season end is already queued for the next restart.
+    pub queued: bool,
     #[serde(skip)]
     items: Vec<Item>,
 }
@@ -154,9 +156,7 @@ fn main_world_name(cfg: &AppConfig, info: &SeasonInfo) -> String {
 
 pub fn plan(cfg: &AppConfig) -> Result<Plan, String> {
     let info = read_season_info(&cfg.season_info_path)?;
-    let waiting_season = launch::read_blocking(&cfg.season_launch_path)
-        .map_err(|e| format!("A new season may be waiting to start: {e}"))?
-        .map(|l| l.season);
+    let queued = super::pending::exists(&cfg.season_pending_path);
     let root = fs::canonicalize(&cfg.minecraft_server_dir)
         .map_err(|_| "The server directory is not available".to_string())?;
     let browser = ServerFiles::new(&root, &cfg.server_files_deny);
@@ -220,7 +220,7 @@ pub fn plan(cfg: &AppConfig) -> Result<Plan, String> {
             .map(|text| ServerState::parse(&text))
             .unwrap_or(ServerState::Unknown)
             .as_str(),
-        waiting_season,
+        queued,
         zip_name,
         items,
         worlds,
@@ -293,7 +293,7 @@ fn walk(
 }
 
 /// What the person ending the season adds.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndRequest {
     /// The season the dialog showed. If the plugin now says otherwise, stop.
@@ -307,23 +307,10 @@ pub struct EndRequest {
     /// Seed for the new world; empty or absent for a random one.
     #[serde(default)]
     pub seed: Option<String>,
-    /// Leave the server stopped once the new world is set up, instead of
-    /// starting it straight away.
-    #[serde(default)]
-    pub start_later: bool,
-    /// With `start_later`, when to start it. Absent waits for someone to
-    /// start it from the panel.
-    #[serde(default)]
-    pub start_at: Option<DateTime<Utc>>,
-}
-
-/// When the new season's server is started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartWhen {
-    /// As soon as the new world is set up.
-    Now,
-    /// Left stopped; started at this time, or by hand if `None`.
-    Later(Option<DateTime<Utc>>),
+    /// Don't touch the server now: end the season at its next restart.
+    /// Not part of what is queued.
+    #[serde(default, skip_serializing)]
+    pub at_next_restart: bool,
 }
 
 /// The next season's settings, checked.
@@ -332,7 +319,6 @@ pub struct Next {
     pub season: u32,
     pub theme: String,
     pub seed: Option<String>,
-    pub start: StartWhen,
 }
 
 impl EndRequest {
@@ -357,16 +343,10 @@ impl EndRequest {
                 self.season
             ));
         }
-        let start = match (self.start_later, self.start_at) {
-            (false, None) => StartWhen::Now,
-            (false, Some(_)) => return Err("A start time needs the server to be left stopped".to_string()),
-            (true, at) => StartWhen::Later(at.map(|t| launch::check_start_at(t, Utc::now())).transpose()?),
-        };
         Ok(Next {
             season: self.next_season,
             theme: reset::clean_theme(&self.next_theme)?,
             seed: reset::clean_seed(self.seed.as_deref())?,
-            start,
         })
     }
 }
@@ -383,8 +363,8 @@ pub const STAGES: &[(&str, &str, f32)] = &[
     ("start", "Starting the server on a new world", 6.0),
 ];
 
-/// The last stage's label when the server is left stopped.
-const LEAVE_STOPPED: &str = "Leaving the server stopped for the new season";
+/// The last stage's label when the job stands in for a Stop.
+const LEAVE_STOPPED: &str = "Leaving the server stopped; the next start brings the new season";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Progress {
@@ -435,18 +415,18 @@ pub fn current() -> Option<Progress> {
 }
 
 /// Claim the single job slot, or `None` if a job is already running.
-/// `start_later` names the last stage for a server left stopped.
-pub fn begin(season: u32, by: &str, start_later: bool) -> Option<Job> {
+/// `leave_stopped` names the last stage for a job standing in for a Stop.
+pub fn begin(season: u32, by: &str, leave_stopped: bool) -> Option<Job> {
     let mut slot = jobs().lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|job| locked(job).state == "running") {
         return None;
     }
-    let job = Arc::new(Mutex::new(new_progress(season, by, start_later)));
+    let job = Arc::new(Mutex::new(new_progress(season, by, leave_stopped)));
     *slot = Some(job.clone());
     Some(job)
 }
 
-fn new_progress(season: u32, by: &str, start_later: bool) -> Progress {
+fn new_progress(season: u32, by: &str, leave_stopped: bool) -> Progress {
     Progress {
         id: uuid::Uuid::new_v4().to_string(),
         season,
@@ -458,7 +438,7 @@ fn new_progress(season: u32, by: &str, start_later: bool) -> Progress {
         stage_index: 0,
         stages: STAGES
             .iter()
-            .map(|s| if start_later && s.0 == "start" { LEAVE_STOPPED } else { s.1 })
+            .map(|s| if leave_stopped && s.0 == "start" { LEAVE_STOPPED } else { s.1 })
             .collect(),
         percent: 0.0,
         bytes_done: 0,
@@ -614,7 +594,7 @@ fn verify_zip(path: &Path, written: &[(String, u64)]) -> Result<(), String> {
 }
 
 /// Ask the sidecar to start or stop the server and wait for its verdict.
-pub(super) async fn power(state: &crate::AppState, action: PowerAction, timeout: std::time::Duration) -> Result<(), String> {
+async fn power(state: &crate::AppState, action: PowerAction, timeout: std::time::Duration) -> Result<(), String> {
     let id = control::new_job_id();
     control::request(&state.config.control_dir, action, &id)
         .await
@@ -664,9 +644,17 @@ async fn stop_server(state: &crate::AppState, job: &Job, season: u32) -> Result<
 }
 
 /// Carry out the end of the season. Errors are written to the job.
-pub async fn run(state: actix_web::web::Data<crate::AppState>, job: Job, request: EndRequest, by: String) {
+/// `leave_stopped` leaves the server down at the end, for a job standing in
+/// for a Stop; a failure still starts it again if this job stopped it.
+pub async fn run(
+    state: actix_web::web::Data<crate::AppState>,
+    job: Job,
+    request: EndRequest,
+    by: String,
+    leave_stopped: bool,
+) {
     let mut stopped_by_us = false;
-    let result = run_steps(&state, &job, request, &by, &mut stopped_by_us).await;
+    let result = run_steps(&state, &job, request, &by, leave_stopped, &mut stopped_by_us).await;
     let result = match result {
         Err(e) if stopped_by_us => {
             // Whatever failed, the server does not stay down because of it.
@@ -694,6 +682,7 @@ async fn run_steps(
     job: &Job,
     request: EndRequest,
     by: &str,
+    leave_stopped: bool,
     stopped_by_us: &mut bool,
 ) -> Result<(), String> {
     let cfg = state.config.clone();
@@ -721,8 +710,11 @@ async fn run_steps(
     if !plan.enough_space {
         return Err("There isn't enough free disk space for the zip".to_string());
     }
-    if let Some(waiting) = plan.waiting_season {
-        return Err(format!("Season {waiting} is set up and waiting to start, so nothing was done"));
+    if plan.queued {
+        return Err(format!(
+            "Season {}'s end is already queued for the next restart, so nothing was done. Cancel it, or restart now.",
+            plan.season
+        ));
     }
     let initial = control::status(&cfg.control_dir).await;
     if initial == ServerState::Unknown {
@@ -913,38 +905,10 @@ async fn run_steps(
     }
 
     set_stage(job, "start");
-    if let StartWhen::Later(at) = next.start {
-        // Written before the job finishes, so power actions are never allowed
-        // in between and nothing can start the new season early.
-        let waiting = Launch {
-            season: next.season,
-            theme: next.theme.clone(),
-            ended_season: plan.season,
-            start_at: at,
-            scheduled_by: by.to_string(),
-            scheduled_at: Utc::now(),
-            last_error: None,
-        };
-        // Not started on failure either: whoever asked for a later start
-        // didn't want the new season to begin now.
+    if leave_stopped {
         *stopped_by_us = false;
-        launch::write(&cfg.season_launch_path, &waiting).await.map_err(|e| {
-            format!(
-                "Season {} is archived and the new world is set up, but the start couldn't be scheduled ({e}). \
-                 The server is stopped: start it from the Console when season {} should begin.",
-                plan.season, next.season
-            )
-        })?;
-        note(job, match at {
-            Some(t) => format!("The server stays stopped until {}", t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-            None => "The server stays stopped until it is started from this page".to_string(),
-        });
-        log::info!(
-            "season: season {} ended by {by}; season {} waits to start{}",
-            plan.season,
-            next.season,
-            at.map(|t| format!(" at {t}")).unwrap_or_default()
-        );
+        note(job, format!("The server stays stopped; starting it brings up season {}", next.season));
+        log::info!("season: season {} ended by {by}; season {} begins at the next start", plan.season, next.season);
         return Ok(());
     }
     power(state, PowerAction::Start, START_TIMEOUT).await.map_err(|e| {
@@ -985,7 +949,7 @@ mod tests {
                     "SEASON_INFO_PATH" => p("server/plugins/ServerSideUtils/season.json"),
                     "SEASONS_PATH" => p("content"),
                     "ARCHIVES_DIR" => p("archives"),
-                    "SEASON_LAUNCH_PATH" => p("season-launch.json"),
+                    "SEASON_PENDING_PATH" => p("season-end-pending.json"),
                     _ => None,
                 }
             })
@@ -1048,7 +1012,7 @@ mod tests {
         assert_eq!(plan.kept_worlds, ["eventhub"], "other worlds are neither archived nor removed");
         assert_eq!(plan.next_season, 10);
         assert_eq!(plan.server_state, "unknown", "no sidecar status in the scratch folder");
-        assert_eq!(plan.waiting_season, None);
+        assert!(!plan.queued);
     }
 
     #[test]
@@ -1101,8 +1065,7 @@ mod tests {
             next_season: next,
             next_theme: theme.to_string(),
             seed: seed.map(str::to_string),
-            start_later: false,
-            start_at: None,
+            at_next_restart: false,
         }
     }
 
@@ -1117,22 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_start_is_checked() {
-        let now = request(10, "Ocean", None);
-        assert_eq!(now.validate().unwrap().start, StartWhen::Now);
-        let by_hand = EndRequest { start_later: true, ..now.clone() };
-        assert_eq!(by_hand.validate().unwrap().start, StartWhen::Later(None));
-        let at = Utc::now() + chrono::Duration::days(2);
-        let timed = EndRequest { start_later: true, start_at: Some(at), ..now.clone() };
-        assert_eq!(timed.validate().unwrap().start, StartWhen::Later(Some(at)));
-        let past = EndRequest { start_later: true, start_at: Some(Utc::now() - chrono::Duration::hours(1)), ..now.clone() };
-        assert!(past.validate().is_err(), "a time already gone");
-        let stray = EndRequest { start_at: Some(at), ..now };
-        assert!(stray.validate().is_err(), "a time without leaving the server stopped");
-    }
-
-    #[test]
-    fn a_later_start_renames_the_last_stage() {
+    fn a_job_for_a_stop_renames_the_last_stage() {
         // Not through `begin`: the slot is shared with the zip test.
         let job: Job = Arc::new(Mutex::new(new_progress(9, "test", true)));
         set_stage(&job, "start");

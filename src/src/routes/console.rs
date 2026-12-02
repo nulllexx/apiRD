@@ -275,10 +275,9 @@ pub(crate) async fn queue_power_action(
             "A season is being ended; the server is started again when that finishes".to_string(),
         ));
     }
-    // A new season set up to start later: nothing but its own start may
-    // bring the server up, or the season begins early.
-    if let Some(why) = crate::season::launch::power_refusal(&state.config.season_launch_path).await {
-        return Err(AppError::Conflict(why));
+    // A season end queued for the next restart: this is that restart.
+    if let Some(started) = crate::routes::season::end_queued_season(state, username, action).await? {
+        return Ok(started);
     }
 
     log::info!("console power action by {}: {}", username, action.as_str());
@@ -456,7 +455,48 @@ async fn power_result(
         // save is a success with a warning attached, not a failure.
         "saveError": tracked.save_error,
         "error": tracked.error,
+        // This action is ending that season; follow it in the Archives view.
+        "seasonEnd": tracked.season_end,
     })))
+}
+
+/// GET /api/admin/console/restart-schedule -- the daily restarts, and when
+/// the next one is.
+async fn get_restart_schedule(
+    state: web::Data<AppState>,
+    _admin: Require<perm::ConsoleView>,
+) -> Result<HttpResponse, AppError> {
+    let schedule = crate::console::schedule::read(&state.config.restart_schedule_path)
+        .await
+        .map_err(AppError::Internal)?;
+    let next = schedule.next_after(chrono::Utc::now());
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "schedule": schedule, "next": next })))
+}
+
+/// PUT /api/admin/console/restart-schedule
+async fn put_restart_schedule(
+    req: actix_web::HttpRequest,
+    state: web::Data<AppState>,
+    admin: Require<perm::ConsolePower>,
+    body: web::Json<crate::console::schedule::Schedule>,
+) -> Result<HttpResponse, AppError> {
+    require_panel_header(&req, "The restart schedule can only be changed from the admin panel")?;
+    let schedule = body.into_inner().validate().map_err(AppError::BadRequest)?;
+    let what = if schedule.enabled {
+        format!("restart daily at {} ({})", schedule.times.join(", "), schedule.timezone)
+    } else {
+        "turn off scheduled restarts".to_string()
+    };
+    let record = audit_or_refuse(&state, &admin, Kind::Power, &what, None).await?;
+    let written = crate::console::schedule::write(&state.config.restart_schedule_path, &schedule).await;
+    audit::settle(&state.pool, &state.console.audit, record, written.as_ref().map(|_| ()).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| {
+            log::error!("console: couldn't save the restart schedule: {e}");
+            AppError::Internal("The schedule couldn't be saved".to_string())
+        })?;
+    let next = schedule.next_after(chrono::Utc::now());
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "schedule": schedule, "next": next })))
 }
 
 /// Write every player and every loaded chunk to disk, and wait for it.
@@ -1460,7 +1500,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             // Three segments, so it cannot collide with `/power/{action}` --
             // but kept next to "status" because both are exceptions to it.
             .route("/power/result/{job}", web::get().to(power_result))
-            .route("/power/{action}", web::post().to(power)),
+            .route("/power/{action}", web::post().to(power))
+            .route("/restart-schedule", web::get().to(get_restart_schedule))
+            .route("/restart-schedule", web::put().to(put_restart_schedule)),
     );
 }
 

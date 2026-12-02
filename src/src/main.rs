@@ -77,12 +77,11 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
-    // Start a new season left waiting by "End season" once its time comes.
-    // Reads the schedule from disk, so a start set before this process
-    // restarted still happens.
-    let launch_state = app_state.clone();
+    // The daily restart schedule. A season end queued for "the next restart"
+    // happens at whichever restart comes first, this one included.
+    let schedule_state = app_state.clone();
     tokio::spawn(async move {
-        api_rd::season::launch::run_scheduler(launch_state).await;
+        console::schedule::run(schedule_state).await;
     });
 
     // Spawn file watcher for player count

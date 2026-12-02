@@ -91,11 +91,12 @@ pub struct AppConfig {
     /// built-in ones (`season-override.json`). Written by "End season" for the
     /// season that follows.
     pub season_override_path: String,
-    /// The next season's start, while "End season" has left the server stopped
-    /// for it to start later (`season-launch.json`). Absent the rest of the
-    /// time. Kept with the API's own data so it survives a restart of either
-    /// container.
-    pub season_launch_path: String,
+    /// A season end queued for the next restart (`season-end-pending.json`).
+    /// Absent the rest of the time. Kept with the API's own data so it
+    /// survives a restart of either container.
+    pub season_pending_path: String,
+    /// The daily restart schedule the API runs (`restart-schedule.json`).
+    pub restart_schedule_path: String,
     /// Season archive records, served by the website at `/archives/`.
     pub archives_dir: String,
     pub media_path: String,
@@ -264,9 +265,13 @@ impl AppConfig {
                 "SEASON_OVERRIDE_PATH",
                 "/mcserver/plugins/ServerSideUtils/season-override.json",
             ),
-            season_launch_path: optional(
-                "SEASON_LAUNCH_PATH",
-                "/home/useradmin/api/mainapi/data/season-launch.json",
+            season_pending_path: optional(
+                "SEASON_PENDING_PATH",
+                "/home/useradmin/api/mainapi/data/season-end-pending.json",
+            ),
+            restart_schedule_path: optional(
+                "RESTART_SCHEDULE_PATH",
+                "/home/useradmin/api/mainapi/data/restart-schedule.json",
             ),
             archives_dir: optional("ARCHIVES_DIR", "/usr/share/nginx/html/archives"),
             media_path: optional("MEDIA_PATH", "C:/server/media"),

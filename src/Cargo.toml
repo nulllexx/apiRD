@@ -35,6 +35,7 @@ base64 = "0.22"
 fastnbt = "2"
 flate2 = "1"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+chrono-tz = "0.10"
 
 [dev-dependencies]
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }

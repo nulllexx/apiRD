@@ -190,6 +190,9 @@ pub struct PowerJob {
     pub save_error: Option<String>,
     pub error: Option<String>,
     pub output: Option<String>,
+    /// Set when this action is ending a season (one was queued for the next
+    /// restart): the season being ended. Its progress is the season job's.
+    pub season_end: Option<u32>,
     started: std::time::Instant,
 }
 
@@ -215,6 +218,7 @@ impl PowerJobs {
             save_error: None,
             error: None,
             output: None,
+            season_end: None,
             started: std::time::Instant::now(),
         };
 

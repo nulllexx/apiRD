@@ -20,6 +20,7 @@ pub mod models;
 pub mod multiverse;
 pub mod players;
 pub mod presence;
+pub mod schedule;
 pub mod snbt;
 pub mod stats;
 pub mod tail;

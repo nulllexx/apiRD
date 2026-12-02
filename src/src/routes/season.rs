@@ -6,17 +6,17 @@
 //! console audit log.
 
 use actix_web::{web, HttpRequest, HttpResponse};
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::access::perm;
 use crate::console::audit::{self, Kind, Outcome};
+use crate::console::control::{self, Phase, PowerAction, ServerState};
 use crate::error::AppError;
 use crate::middleware::permission::Require;
-use crate::routes::console::{audit_or_refuse, require_panel_request};
+use crate::routes::console::{audit_or_refuse, queue_power_action, require_panel_request};
 use crate::season::archive::{ArchiveInput, ArchiveStore};
-use crate::season::end::{self, StartWhen};
-use crate::season::launch;
+use crate::season::end;
+use crate::season::pending;
 use crate::AppState;
 
 fn store(state: &AppState) -> ArchiveStore {
@@ -56,8 +56,43 @@ pub(crate) async fn public_current(state: web::Data<AppState>) -> Result<HttpRes
         .json(serde_json::json!({ "season": info.season, "theme": info.theme })))
 }
 
-/// POST /api/admin/season/end -- start ending the season. Answers at once;
-/// progress is at `/end/status`.
+/// Run the end-season job in the background. `record` is its audit entry,
+/// finished with it; `power_job`, if the job is standing in for a power
+/// action, is settled with it too.
+fn spawn_end_job(
+    state: &web::Data<AppState>,
+    job: end::Job,
+    request: end::EndRequest,
+    by: String,
+    leave_stopped: bool,
+    record: audit::Record,
+    power_job: Option<String>,
+) {
+    let task_state = state.clone();
+    actix_web::rt::spawn(async move {
+        end::run(task_state.clone(), job.clone(), request, by, leave_stopped).await;
+        let (outcome, detail) = match job.lock() {
+            Ok(p) if p.state == "done" => (Outcome::Ok, p.zip_url.clone()),
+            Ok(p) => (Outcome::Failed, p.error.clone()),
+            Err(_) => (Outcome::Failed, None),
+        };
+        if let Some(id) = power_job {
+            let failed = outcome == Outcome::Failed;
+            let error = detail.clone();
+            task_state.power_jobs.update(&id, |t| {
+                t.phase = if failed { Phase::Failed } else { Phase::Done };
+                if failed {
+                    t.error = error.or_else(|| Some("Ending the season failed".to_string()));
+                }
+            });
+        }
+        audit::finish(&task_state.pool, &task_state.console.audit, record, outcome, detail.as_deref()).await;
+    });
+}
+
+/// POST /api/admin/season/end -- end the season now (answers at once;
+/// progress is at `/end/status`), or with `at_next_restart`, queue it for the
+/// next restart and leave the server alone.
 async fn end_season(
     req: HttpRequest,
     state: web::Data<AppState>,
@@ -69,20 +104,58 @@ async fn end_season(
 
     // Everything that can be checked before anything long starts.
     let next = request.validate().map_err(AppError::BadRequest)?;
+    let pending_path = state.config.season_pending_path.clone();
 
-    let start_later = next.start != StartWhen::Now;
-    let job = end::begin(request.season, &admin.username, start_later)
+    if request.at_next_restart {
+        // Checked now so a problem is found while someone is looking, not at
+        // 4 a.m.; the job checks all of it again when it runs.
+        let cfg = state.config.clone();
+        let plan = blocking(move || end::plan(&cfg)).await?.map_err(AppError::Conflict)?;
+        if plan.season != request.season {
+            return Err(AppError::Conflict(format!(
+                "ServerSideUtils now reports season {}, not {}. Reopen the dialog to check the details.",
+                plan.season, request.season
+            )));
+        }
+        if plan.zip_exists || plan.record_exists {
+            return Err(AppError::Conflict(format!("Season {} has already been archived", plan.season)));
+        }
+        if plan.queued {
+            return Err(AppError::Conflict(format!("Season {}'s end is already queued for the next restart", plan.season)));
+        }
+        if end::is_running() {
+            return Err(AppError::Conflict("A season is being ended".to_string()));
+        }
+        let record = audit_or_refuse(
+            &state,
+            &admin,
+            Kind::Season,
+            &format!("queue the end of season {} for the next restart (season {} follows)", request.season, next.season),
+            None,
+        )
+        .await?;
+        let queued = pending::Pending { request, queued_by: admin.username.clone(), queued_at: chrono::Utc::now() };
+        let written = pending::write(&pending_path, &queued).await.map_err(|e| e.to_string());
+        audit::settle(&state.pool, &state.console.audit, record, written).await.map_err(|e| {
+            log::error!("season: couldn't queue the season end: {e}");
+            AppError::Internal("The season end couldn't be queued".to_string())
+        })?;
+        log::info!("season: {} queued the end of season {} for the next restart", admin.username, queued.request.season);
+        return Ok(HttpResponse::Ok().json(serde_json::json!({ "pending": queued })));
+    }
+
+    if pending::exists(&pending_path) {
+        return Err(AppError::Conflict(
+            "This season's end is already queued for the next restart. Cancel it, or restart now.".to_string(),
+        ));
+    }
+    let job = end::begin(request.season, &admin.username, false)
         .ok_or_else(|| AppError::Conflict("A season is already being ended".to_string()))?;
-    let when = match next.start {
-        StartWhen::Now => String::new(),
-        StartWhen::Later(None) => " later, by hand".to_string(),
-        StartWhen::Later(Some(at)) => format!(" at {}", at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-    };
     let record = match audit_or_refuse(
         &state,
         &admin,
         Kind::Season,
-        &format!("end season {} and start season {}{when}", request.season, next.season),
+        &format!("end season {} and start season {}", request.season, next.season),
         None,
     )
     .await
@@ -97,97 +170,128 @@ async fn end_season(
     log::info!("season: {} is ending season {}", admin.username, request.season);
 
     let progress = job.lock().map(|p| p.clone()).map_err(|_| AppError::Internal("Job state lost".into()))?;
-    let task_state = state.clone();
-    let by = admin.username.clone();
-    actix_web::rt::spawn(async move {
-        end::run(task_state.clone(), job.clone(), request, by).await;
-        let (outcome, detail) = match job.lock() {
-            Ok(p) if p.state == "done" => (Outcome::Ok, p.zip_url.clone()),
-            Ok(p) => (Outcome::Failed, p.error.clone()),
-            Err(_) => (Outcome::Failed, None),
-        };
-        audit::finish(&task_state.pool, &task_state.console.audit, record, outcome, detail.as_deref()).await;
-    });
-
+    spawn_end_job(&state, job, request, admin.username.clone(), false, record, None);
     Ok(HttpResponse::Accepted().json(progress))
 }
 
-/// GET /api/admin/season/end/status -- the running job, or the last one,
-/// and the new season waiting to start, if there is one.
+/// Called for every power action: if a season end is queued, this action is
+/// it. Restart (or Start, while the server is stopped) runs the job and
+/// comes up on the new season; Stop runs it and leaves the server down.
+/// Returns the power job to follow, or `None` to carry on as usual.
+pub(crate) async fn end_queued_season(
+    state: &web::Data<AppState>,
+    username: &str,
+    action: PowerAction,
+) -> Result<Option<(String, Phase)>, AppError> {
+    let path = &state.config.season_pending_path;
+    let queued = match pending::read(path).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(None),
+        // Never blocks a restart: the season just doesn't end with it.
+        Err(e) => {
+            log::error!("season: {e}; this {} goes ahead without ending the season", action.as_str());
+            return Ok(None);
+        }
+    };
+    if action == PowerAction::Start && control::status(&state.config.control_dir).await != ServerState::Stopped {
+        // Starting a running server does nothing, and mustn't end the season.
+        return Ok(None);
+    }
+    let leave_stopped = action == PowerAction::Stop;
+    let request = queued.request.clone();
+    let job = end::begin(request.season, &queued.queued_by, leave_stopped)
+        .ok_or_else(|| AppError::Conflict("A season is already being ended".to_string()))?;
+
+    // Off the queue before anything runs, so a failure is reported once in
+    // the Archives view rather than tried again at every restart.
+    if let Err(e) = pending::clear(path).await {
+        end::abandon(&job, format!("The queued season end couldn't be taken off the queue ({e})"));
+        return Err(AppError::Internal("The queued season end couldn't be started".to_string()));
+    }
+    let command = format!(
+        "end season {} and start season {} ({}, queued by {})",
+        request.season,
+        request.next_season,
+        action.as_str(),
+        queued.queued_by
+    );
+    let record = match audit::begin(&state.pool, username, Kind::Season, &command, None).await {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("season: refusing to end the season unrecorded: {e}");
+            if let Err(w) = pending::write(path, &queued).await {
+                log::error!("season: and couldn't put the queued season end back: {w}");
+            }
+            end::abandon(&job, "It couldn't be recorded in the audit log".to_string());
+            return Err(AppError::Internal(
+                "The action was not run: it could not be recorded in the audit log".to_string(),
+            ));
+        }
+    };
+    let power_job = state.power_jobs.open(action, Phase::Queued);
+    let season = request.season;
+    state.power_jobs.update(&power_job, |t| t.season_end = Some(season));
+    log::info!("season: {username}'s {} ends season {season}", action.as_str());
+    spawn_end_job(state, job, request, queued.queued_by, leave_stopped, record, Some(power_job.clone()));
+    Ok(Some((power_job, Phase::Queued)))
+}
+
+/// GET /api/admin/season/end/status -- the running job, or the last one; the
+/// season end queued for the next restart, if any; and when that is.
 async fn end_status(
     state: web::Data<AppState>,
     _admin: Require<perm::SeasonEnd>,
 ) -> Result<HttpResponse, AppError> {
-    let (waiting, waiting_error) = match launch::read(&state.config.season_launch_path).await {
-        Ok(w) => (w, None),
+    let (queued, queued_error) = match pending::read(&state.config.season_pending_path).await {
+        Ok(p) => (p, None),
         Err(e) => (None, Some(e)),
     };
+    let next_restart = crate::console::schedule::read(&state.config.restart_schedule_path)
+        .await
+        .ok()
+        .and_then(|s| s.next_after(chrono::Utc::now()));
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "job": end::current(),
-        "launch": waiting,
-        "launch_error": waiting_error,
-        "launch_starting": launch::is_starting(),
+        "pending": queued,
+        "pending_error": queued_error,
+        "next_restart": next_restart,
     })))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScheduleBody {
-    /// When to start; `null` waits for someone to start it.
-    start_at: Option<DateTime<Utc>>,
-}
-
-/// PUT /api/admin/season/launch -- change when the waiting season starts.
-async fn reschedule_launch(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    admin: Require<perm::SeasonEnd>,
-    body: web::Json<ScheduleBody>,
-) -> Result<HttpResponse, AppError> {
-    require_panel_request(&req)?;
-    let at = body.into_inner().start_at;
-    if let Some(at) = at {
-        launch::check_start_at(at, Utc::now()).map_err(AppError::BadRequest)?;
-    }
-    let what = match at {
-        Some(at) => format!("schedule the new season's start for {}", at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        None => "unschedule the new season's start".to_string(),
-    };
-    let record = audit_or_refuse(&state, &admin, Kind::Season, &what, None).await?;
-    let result = launch::reschedule(&state, at, &admin.username).await;
-    let (outcome, detail) = match &result {
-        Ok(_) => (Outcome::Ok, None),
-        Err(e) => (Outcome::Failed, Some(e.as_str())),
-    };
-    audit::finish(&state.pool, &state.console.audit, record, outcome, detail).await;
-    let saved = result.map_err(AppError::Conflict)?;
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "launch": saved })))
-}
-
-/// POST /api/admin/season/launch/start -- start the waiting season now.
-/// Answers once the start is under way; the outcome is at `/end/status`.
-async fn start_launch(
+/// DELETE /api/admin/season/pending -- don't end the season at the next
+/// restart after all.
+async fn cancel_pending(
     req: HttpRequest,
     state: web::Data<AppState>,
     admin: Require<perm::SeasonEnd>,
 ) -> Result<HttpResponse, AppError> {
     require_panel_request(&req)?;
-    if launch::is_starting() {
-        return Err(AppError::Conflict("The new season is already starting".to_string()));
+    let path = state.config.season_pending_path.clone();
+    if !pending::exists(&path) {
+        return Err(AppError::Conflict("No season end is queued".to_string()));
     }
-    match launch::read(&state.config.season_launch_path).await {
-        Ok(None) => return Err(AppError::Conflict("No season is waiting to start".to_string())),
-        // A damaged file is exactly what Start is for.
-        Ok(Some(_)) | Err(_) => {}
+    let record = audit_or_refuse(&state, &admin, Kind::Season, "cancel the season end queued for the next restart", None).await?;
+    let cleared = pending::clear(&path).await.map_err(|e| e.to_string());
+    audit::settle(&state.pool, &state.console.audit, record, cleared).await.map_err(|e| {
+        log::error!("season: couldn't cancel the queued season end: {e}");
+        AppError::Internal("The queued season end couldn't be cancelled".to_string())
+    })?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({ "pending": null })))
+}
+
+/// POST /api/admin/season/pending/restart -- restart now, which ends the
+/// queued season. The same restart as the Console's button.
+async fn restart_pending(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    admin: Require<perm::SeasonEnd>,
+) -> Result<HttpResponse, AppError> {
+    require_panel_request(&req)?;
+    if !pending::exists(&state.config.season_pending_path) {
+        return Err(AppError::Conflict("No season end is queued".to_string()));
     }
-    let worker = state.clone();
-    let by = admin.username.clone();
-    actix_web::rt::spawn(async move {
-        if let Err(e) = launch::start(&worker, launch::Trigger::Person(by)).await {
-            log::error!("season: starting the new season failed: {e}");
-        }
-    });
-    Ok(HttpResponse::Accepted().json(serde_json::json!({ "starting": true })))
+    let (job, phase) = queue_power_action(&state, &admin.username, PowerAction::Restart).await?;
+    Ok(HttpResponse::Accepted().json(serde_json::json!({ "job": job, "phase": phase.as_str() })))
 }
 
 /// GET /api/admin/season/archives
@@ -281,8 +385,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/current", web::get().to(current))
             .route("/end", web::post().to(end_season))
             .route("/end/status", web::get().to(end_status))
-            .route("/launch", web::put().to(reschedule_launch))
-            .route("/launch/start", web::post().to(start_launch))
+            .route("/pending", web::delete().to(cancel_pending))
+            .route("/pending/restart", web::post().to(restart_pending))
             .route("/archives", web::get().to(list_archives))
             // One resource for both methods: a second one on the same path
             // would never be reached, the first answering 405 instead.
