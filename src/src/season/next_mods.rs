@@ -201,20 +201,30 @@ fn io_err(what: &str) -> impl Fn(io::Error) -> StageError + '_ {
     move |e| StageError::Io(format!("{what}: {e}"))
 }
 
-/// A jar name: letters, digits, `.`, `_`, `-`, `+`, ending in `.jar`, not
-/// hidden. Checked before anything is written or recorded.
+/// Whether `c` may appear in a jar name. Besides letters and digits, the
+/// punctuation mod authors put in release names, such as
+/// `[1.21.1-neoforge]-Siege-Machines-1.33.jar` or `Mod (fabric) 1.2.jar`.
+/// Nothing a path, a shell or markup treats specially: names are only ever
+/// file names in one folder, shown as text and percent-encoded in links.
+pub fn jar_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '[' | ']' | '(' | ')' | ' ')
+}
+
+/// A jar name: letters, digits, spaces and `. _ - + [ ] ( )`, ending in
+/// `.jar`, not hidden, not starting with a space. Checked before anything is
+/// written or recorded.
 pub fn check_jar_name(name: &str) -> Result<(), StageError> {
     let ok = name.len() <= MAX_NAME
         && name.len() > 4
         && name.ends_with(".jar")
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !name.starts_with(['.', ' '])
         && !name.contains("..")
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+        && name.chars().all(jar_name_char);
     if ok {
         Ok(())
     } else {
         Err(StageError::Invalid(format!(
-            "`{}` isn't an accepted jar name: letters, digits, dots, dashes, underscores and +, ending in .jar, \
+            "`{}` isn't an accepted jar name: letters, digits, spaces and . _ - + [ ] ( ), ending in .jar, \
              at most {MAX_NAME} characters",
             name.chars().take(80).collect::<String>()
         )))
@@ -805,10 +815,17 @@ mod tests {
 
     #[test]
     fn jar_names_are_plain() {
-        for ok in ["create-1.21.1-6.0.6.jar", "Mekanism-1.21.1-10.7.14.79.jar", "sodium+mc1.21.jar", "a_b.jar"] {
+        for ok in [
+            "create-1.21.1-6.0.6.jar",
+            "Mekanism-1.21.1-10.7.14.79.jar",
+            "sodium+mc1.21.jar",
+            "a_b.jar",
+            "[1.21.1-neoforge]-Siege-Machines-1.33.jar",
+            "Some Mod (neoforge) 1.2.jar",
+        ] {
             assert!(check_jar_name(ok).is_ok(), "{ok}");
         }
-        for bad in [".hidden.jar", "x.zip", ".jar", "a/b.jar", "a\\b.jar", "a..b.jar", "spa ce.jar", "x.JAR", "é.jar", "x.jar\0", &format!("{}.jar", "a".repeat(130))] {
+        for bad in [".hidden.jar", "x.zip", ".jar", "a/b.jar", "a\\b.jar", "a..b.jar", " lead.jar", "x.JAR", "a'b.jar", "a&b.jar", "a%20b.jar", "a{b}.jar", "é.jar", "x.jar\0", &format!("{}.jar", "a".repeat(130))] {
             assert!(check_jar_name(bad).is_err(), "{bad:?}");
         }
         assert_eq!(base_name("C:\\Users\\me\\create.jar"), "create.jar");

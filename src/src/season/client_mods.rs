@@ -78,9 +78,12 @@ pub fn valid_key(key: &str) -> bool {
         Some(file) => (file, 128),
         None => (key, 64),
     };
-    !body.is_empty()
-        && body.len() <= max
-        && body.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
+    let allowed = |c: char| match key.starts_with("file:") {
+        // A jar without a mod id is keyed by its file name.
+        true => super::next_mods::jar_name_char(c),
+        false => c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'),
+    };
+    !body.is_empty() && body.len() <= max && body.chars().all(allowed)
 }
 
 /// Set (`Some`) or clear (`None`) staff's choice for `key`.
@@ -407,6 +410,7 @@ mod tests {
         assert_eq!(sides(&cfg)[3].1, Side::Required, "cleared, back to what the jar says");
         assert!(set_override(&cfg.mod_sides_path, "../etc", Some(Side::Server)).is_err());
         assert!(valid_key("file:plain-lib-2.5.1.jar") && !valid_key("file:") && !valid_key("a b"));
+        assert!(valid_key("file:[1.21.1-neoforge]-Siege-Machines-1.33.jar"), "any accepted jar name");
 
         fs::write(&cfg.mod_sides_path, b"{ not json").unwrap();
         assert!(current(&cfg).is_err(), "unreadable choices are an error, not a guess");
