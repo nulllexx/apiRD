@@ -4580,3 +4580,254 @@ async fn mcp_tokens_reach_only_what_their_owner_holds_and_stop_when_access_does(
 
     clean(pool.clone()).await;
 }
+
+/// A jar shaped like an Arclight build: what `console::software` reads to
+/// decide what a jar is.
+fn arclight_test_jar(path: &std::path::Path, version: &str, neoforge: &str) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+    write!(zip, "Manifest-Version: 1.0\r\nImplementation-Title: Arclight\r\nImplementation-Version: arclight-1.21.1-{version}\r\n\r\n").unwrap();
+    zip.start_file("META-INF/installer.json", opts).unwrap();
+    write!(zip, r#"{{"installer":{{"minecraft":"1.21.1","neoforge":"{neoforge}"}}}}"#).unwrap();
+    zip.start_file("io/izzel/arclight/boot/neoforge/application/Main_Neoforge.class", opts).unwrap();
+    zip.write_all(b"\xca\xfe\xba\xbe").unwrap();
+    zip.finish().unwrap();
+}
+
+fn sha1_of(path: &std::path::Path) -> String {
+    api_rd::console::software::hash_file(path).unwrap().0
+}
+
+/// Updating the server software from the panel: anyone watching the console
+/// sees the version; checking and installing need `software.update`, the
+/// panel and the account's password; a mod that wouldn't load blocks a build
+/// unless overridden; a queued update is installed by the next restart, with
+/// the old jar kept; and installing a kept jar is the rollback.
+#[actix_web::test]
+async fn the_server_software_is_updated_and_rolled_back_from_the_panel() {
+    let Some(pool) = shared_pool().await else {
+        eprintln!("skipping the_server_software_is_updated_and_rolled_back_from_the_panel: TEST_DATABASE_URL not set");
+        return;
+    };
+    let _serialized = DB_TEST_LOCK.lock().await;
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
+
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query(r"DELETE FROM users WHERE username LIKE 'softtest\_%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM roles WHERE name LIKE 'softtest-%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM console_audit WHERE username LIKE 'softtest\_%'").execute(&pool).await.unwrap();
+    };
+    clean(pool.clone()).await;
+    let hash = bcrypt::hash("hunter2", 4).unwrap();
+    for (id, name, role, perms) in [
+        ("softtest-viewer", "softtest_viewer", "softtest-viewer", &["console.view"][..]),
+        ("softtest-admin", "softtest_admin", "softtest-admin", &["console.view", "console.power", "software.update"][..]),
+    ] {
+        sqlx::query("INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)")
+            .bind(id).bind(name).bind(&hash).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO roles (name, description, is_system) VALUES (?, '', FALSE)")
+            .bind(role).execute(&pool).await.unwrap();
+        for permission in perms {
+            sqlx::query("INSERT INTO role_permissions (role_id, permission) SELECT id, ? FROM roles WHERE name = ?")
+                .bind(permission).bind(role).execute(&pool).await.unwrap();
+        }
+        grant_role(&pool, id, role).await;
+    }
+
+    let base = std::env::temp_dir().join(format!("apird-software-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for dir in ["server/mods", "control", "data/software/downloads", "data/software/backups"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    // Running 1.0.1; 1.0.2 downloaded and checked; 1.0.0 run before.
+    let jar = base.join("server/software.jar");
+    arclight_test_jar(&jar, "1.0.1-8ec9529", "21.1.192");
+    let running = sha1_of(&jar);
+    let staged = base.join("data/software/newer.jar");
+    arclight_test_jar(&staged, "1.0.2-SNAPSHOT-a3e2991", "21.1.264");
+    let newer = sha1_of(&staged);
+    std::fs::rename(&staged, base.join(format!("data/software/downloads/{newer}.jar"))).unwrap();
+    let kept = base.join("data/software/older.jar");
+    arclight_test_jar(&kept, "1.0.0-3457560", "21.1.117");
+    let older = sha1_of(&kept);
+    std::fs::rename(&kept, base.join(format!("data/software/backups/{older}.jar"))).unwrap();
+    // Create needs NeoForge 21.1.152 or newer, so 1.0.0 would break it.
+    {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(base.join("server/mods/create-6.0.6.jar")).unwrap());
+        zip.start_file("META-INF/neoforge.mods.toml", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"[[mods]]\nmodId=\"create\"\ndisplayName=\"Create\"\n[[dependencies.create]]\nmodId=\"neoforge\"\ntype=\"required\"\nversionRange=\"[21.1.152,)\"\nside=\"BOTH\"\n").unwrap();
+        zip.finish().unwrap();
+    }
+    std::fs::write(base.join("control/status"), "running\n").unwrap();
+    let (sidecar, seen) = fake_sidecar(base.join("control"));
+
+    let mut state = test_state(pool.clone());
+    let path = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    state.config.minecraft_server_dir = path("server");
+    state.config.mods_dir = path("server/mods");
+    state.config.software_jar_path = path("server/software.jar");
+    state.config.software_dir = path("data/software");
+    state.config.control_dir = path("control");
+    state.config.season_pending_path = path("data/season-end-pending.json");
+    state.config.restart_schedule_path = path("data/restart-schedule.json");
+    state.config.seasons_path = path("content");
+    state.config.archives_dir = path("archives");
+    state.config.storage_base = path("storage");
+    // Nothing listens there: a build that isn't on hand can't be fetched.
+    state.config.arclight_files_url = "http://127.0.0.1:1".to_string();
+    let app = test::init_service(App::new().app_data(web::Data::new(state)).configure(configure_api)).await;
+
+    let viewer = session_cookie("softtest_viewer", "softtest-viewer");
+    let admin = session_cookie("softtest_admin", "softtest-admin");
+    let call = |who: &actix_web::cookie::Cookie<'static>, method: &str, uri: &str, body: Option<serde_json::Value>, panel: bool| {
+        let req = match method {
+            "GET" => test::TestRequest::get(),
+            "DELETE" => test::TestRequest::delete(),
+            _ => test::TestRequest::post(),
+        }
+        .uri(uri)
+        .cookie(who.clone());
+        let req = if panel { req.insert_header(("x-rd-panel", "1")) } else { req };
+        match body {
+            Some(b) => req.set_json(b).to_request(),
+            None => req.to_request(),
+        }
+    };
+    let install = |sha1: &str, when: &str, password: &str, ignore: bool| {
+        serde_json::json!({ "sha1": sha1, "when": when, "password": password, "ignore_conflicts": ignore })
+    };
+
+    // What runs, for anyone watching the console.
+    let resp = test::call_service(&app, call(&viewer, "GET", "/api/admin/software", None, false)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["current"]["version"], "1.0.1-8ec9529");
+    assert_eq!(body["current"]["loader_version"], "21.1.192");
+    assert_eq!(body["expected"], serde_json::json!({ "minecraft": "1.21.1", "loader": "neoforge" }));
+    assert_eq!(body["backups"][0]["version"], "1.0.0-3457560");
+
+    // Nothing else without software.update, and nothing from outside the panel.
+    let check = |sha1: &str| Some(serde_json::json!({ "sha1": sha1 }));
+    assert_eq!(test::call_service(&app, call(&viewer, "GET", "/api/admin/software/builds", None, true)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(test::call_service(&app, call(&viewer, "POST", "/api/admin/software/check", check(&newer), true)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(test::call_service(&app, call(&viewer, "POST", "/api/admin/software/install", Some(install(&newer, "now", "hunter2", false)), true)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(test::call_service(&app, call(&admin, "POST", "/api/admin/software/check", check(&newer), false)).await.status(), StatusCode::FORBIDDEN);
+
+    // Checking: what installing it would do.
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/software/check", check(&newer), true)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!((body["build"]["version"].as_str(), body["origin"].as_str()), (Some("1.0.2-SNAPSHOT-a3e2991"), Some("download")));
+    assert_eq!(body["conflicts"], serde_json::json!([]));
+    assert_eq!(body["problem"], serde_json::Value::Null);
+    let body: serde_json::Value =
+        test::read_body_json(test::call_service(&app, call(&admin, "POST", "/api/admin/software/check", check(&older), true)).await).await;
+    assert_eq!(body["origin"], "backup");
+    assert_eq!(body["conflicts"][0]["name"], "Create");
+    assert_eq!(body["conflicts"][0]["needs"], "[21.1.152,)");
+    let body: serde_json::Value =
+        test::read_body_json(test::call_service(&app, call(&admin, "POST", "/api/admin/software/check", check(&running), true)).await).await;
+    assert_eq!(body["problem"], "This is what the server runs now");
+    // Anything not on hand comes from the file server, which isn't there.
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/software/check", check(&"d".repeat(40)), true)).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(test::call_service(&app, call(&admin, "POST", "/api/admin/software/check", check("../../etc"), true)).await.status(), StatusCode::BAD_REQUEST);
+
+    // Installing: the password, and the mods.
+    let pending_file = base.join("data/software/pending.json");
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/software/install", Some(install(&newer, "restart", "wrong", false)), true)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(!pending_file.exists());
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/software/install", Some(install(&older, "restart", "hunter2", false)), true)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "Create wouldn't load on 1.0.0");
+    assert!(!pending_file.exists());
+    assert!(seen.lock().unwrap().is_empty(), "nothing touched the server");
+
+    // Queued for the next restart, once; cancelled; queued again.
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/software/install", Some(install(&newer, "restart", "hunter2", false)), true)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(pending_file.is_file());
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/software/install", Some(install(&older, "restart", "hunter2", true)), true)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "one at a time");
+    let body: serde_json::Value = test::read_body_json(test::call_service(&app, call(&viewer, "GET", "/api/admin/software", None, false)).await).await;
+    assert_eq!(body["pending"]["version"], "1.0.2-SNAPSHOT-a3e2991");
+    assert_eq!(body["pending"]["queued_by"], "softtest_admin");
+    assert_eq!(test::call_service(&app, call(&admin, "DELETE", "/api/admin/software/pending", None, true)).await.status(), StatusCode::OK);
+    assert!(!pending_file.exists());
+    assert_eq!(test::call_service(&app, call(&admin, "DELETE", "/api/admin/software/pending", None, true)).await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        test::call_service(&app, call(&admin, "POST", "/api/admin/software/install", Some(install(&newer, "restart", "hunter2", false)), true)).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(sha1_of(&jar), running, "queued, not installed");
+
+    let wait_for_job = || async {
+        let mut job = serde_json::Value::Null;
+        for _ in 0..100 {
+            let body: serde_json::Value =
+                test::read_body_json(test::call_service(&app, call(&viewer, "GET", "/api/admin/software", None, false)).await).await;
+            job = body["job"].clone();
+            if job["state"] != "running" {
+                break;
+            }
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        job
+    };
+
+    // The restart is the update.
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/console/power/restart", None, true)).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let power_job = body["job"].as_str().unwrap().to_string();
+    assert!(!pending_file.exists(), "off the queue as soon as it runs");
+    let job = wait_for_job().await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!((job["from"].as_str(), job["to"].as_str()), (Some("1.0.1-8ec9529"), Some("1.0.2-SNAPSHOT-a3e2991")));
+    assert_eq!(*seen.lock().unwrap(), ["stop", "start"]);
+    assert_eq!(sha1_of(&jar), newer, "the new jar is in place");
+    assert!(base.join(format!("data/software/backups/{running}.jar")).is_file(), "the old one is kept");
+    let resp = test::call_service(&app, call(&admin, "GET", &format!("/api/admin/console/power/result/{power_job}"), None, true)).await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!((body["softwareUpdate"].as_str(), body["phase"].as_str()), (Some("1.0.2-SNAPSHOT-a3e2991"), Some("done")), "{body}");
+
+    // Rolling back, now.
+    let resp = test::call_service(&app, call(&admin, "POST", "/api/admin/software/install", Some(install(&running, "now", "hunter2", false)), true)).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let job = wait_for_job().await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(sha1_of(&jar), running);
+    assert_eq!(&seen.lock().unwrap()[2..], ["stop", "start"]);
+    let body: serde_json::Value = test::read_body_json(test::call_service(&app, call(&viewer, "GET", "/api/admin/software", None, false)).await).await;
+    assert_eq!(body["current"]["version"], "1.0.1-8ec9529");
+    let kept: Vec<&str> = body["backups"].as_array().unwrap().iter().map(|b| b["version"].as_str().unwrap()).collect();
+    assert_eq!(kept[0], "1.0.2-SNAPSHOT-a3e2991", "newest backup first");
+
+    let audited: Vec<(String, String)> = sqlx::query_as(
+        "SELECT command, outcome FROM console_audit WHERE username = 'softtest_admin' AND kind = 'software' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let audited: Vec<(&str, &str)> = audited.iter().map(|(c, o)| (c.as_str(), o.as_str())).collect();
+    assert_eq!(
+        audited,
+        [
+            ("queue Arclight 1.0.2-SNAPSHOT-a3e2991 for the next restart", "failed"),
+            ("queue a rollback to Arclight 1.0.0-3457560 for the next restart", "failed"),
+            ("queue Arclight 1.0.2-SNAPSHOT-a3e2991 for the next restart", "ok"),
+            ("queue a rollback to Arclight 1.0.0-3457560 for the next restart", "failed"),
+            ("cancel the queued update to Arclight 1.0.2-SNAPSHOT-a3e2991", "ok"),
+            ("queue Arclight 1.0.2-SNAPSHOT-a3e2991 for the next restart", "ok"),
+            ("install Arclight 1.0.2-SNAPSHOT-a3e2991 (restart, queued by softtest_admin)", "ok"),
+            ("roll back to Arclight 1.0.1-8ec9529 now", "ok"),
+        ]
+    );
+
+    sidecar.abort();
+    clean(pool).await;
+    let _ = std::fs::remove_dir_all(&base);
+}

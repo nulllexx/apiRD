@@ -115,6 +115,19 @@ pub struct AppConfig {
     /// The "download every mod" zip for the website, built when the mod list
     /// changes. Derived data: safe to delete at any time.
     pub mod_bundle_dir: String,
+    /// The jar the Minecraft container runs (`CUSTOM_SERVER` in
+    /// docker-compose.yml). Replaced by a software update.
+    pub software_jar_path: String,
+    /// Downloaded Arclight builds, the jars updates replaced, and the update
+    /// queued for the next restart (`console::software`). Must be outside the
+    /// server directory and the website.
+    pub software_dir: String,
+    /// Arclight's file server, the one behind arclight.izzel.io: where builds
+    /// are listed and downloaded from.
+    pub arclight_files_url: String,
+    /// The Arclight loader the server runs (`neoforge`, `forge` or `fabric`).
+    /// Only builds for it are offered.
+    pub arclight_loader: String,
     pub media_path: String,
     pub cors_origin: String,
     pub private_dir: String,
@@ -307,6 +320,13 @@ impl AppConfig {
                 "MOD_BUNDLE_DIR",
                 "/home/useradmin/api/mainapi/data/mod-bundles",
             ),
+            software_jar_path: optional("SOFTWARE_JAR_PATH", "/mcserver/software.jar"),
+            software_dir: optional(
+                "SOFTWARE_DIR",
+                "/home/useradmin/api/mainapi/data/server-software",
+            ),
+            arclight_files_url: optional("ARCLIGHT_FILES_URL", "https://files.hypoglycemia.icu"),
+            arclight_loader: optional("ARCLIGHT_LOADER", "neoforge"),
             media_path: optional("MEDIA_PATH", "C:/server/media"),
             cors_origin: optional("CORS_ORIGIN", "https://bakosmp.go.ro"),
             private_dir: optional("PRIVATE_DIR", "private"),
@@ -505,6 +525,10 @@ mod tests {
         assert!(cfg.item_texture_base_url.starts_with("https://"));
         // Next to server.properties in the same bind mount.
         assert_eq!(cfg.mods_dir, "/mcserver/mods");
+        // The jar compose's CUSTOM_SERVER names, through the API's mount.
+        assert_eq!(cfg.software_jar_path, "/mcserver/software.jar");
+        assert_eq!(cfg.software_dir, "/home/useradmin/api/mainapi/data/server-software");
+        assert_eq!(cfg.arclight_loader, "neoforge");
         assert_eq!(cfg.minecraft_server_dir, "/mcserver");
         assert!(cfg.server_files_deny.is_empty());
         assert!(cfg.server_files_readonly.is_empty());

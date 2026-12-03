@@ -91,6 +91,12 @@ pub enum Permission {
     /// balance on the scoreboard -- on or off. Seeing whether it is on needs
     /// only `ConsoleView`.
     EconomyManage,
+    /// Update the server software (Arclight) to another official build, or
+    /// roll it back, which restarts the server. High trust: the jar runs
+    /// everything. Only official builds for the server's own Minecraft version
+    /// and loader can be installed, and the rules that hold regardless are in
+    /// `console::software`. Seeing the version needs only `ConsoleView`.
+    SoftwareUpdate,
     /// End the season: archive the world and mods to the website and write
     /// its archive record.
     SeasonEnd,
@@ -111,7 +117,7 @@ pub enum Permission {
 }
 
 impl Permission {
-    pub const ALL: [Permission; 24] = [
+    pub const ALL: [Permission; 25] = [
         Permission::PanelAccess,
         Permission::UsersView,
         Permission::UsersModerate,
@@ -130,6 +136,7 @@ impl Permission {
         Permission::ConsoleUpload,
         Permission::ModsUpload,
         Permission::EconomyManage,
+        Permission::SoftwareUpdate,
         Permission::SeasonEnd,
         Permission::SeasonArchives,
         Permission::PollsManage,
@@ -158,6 +165,7 @@ impl Permission {
             Permission::ConsoleUpload => "console.upload",
             Permission::ModsUpload => "mods.upload",
             Permission::EconomyManage => "economy.manage",
+            Permission::SoftwareUpdate => "software.update",
             Permission::SeasonEnd => "season.end",
             Permission::SeasonArchives => "season.archives",
             Permission::PollsManage => "polls.manage",
@@ -199,6 +207,10 @@ impl Permission {
             Permission::EconomyManage => {
                 "Turn the server economy on or off: the shop, selling, /sendmoney and balances"
             }
+            Permission::SoftwareUpdate => {
+                "Update or roll back the server software (Arclight), which restarts the server \
+                 (high trust: it is what runs everything)"
+            }
             Permission::SeasonEnd => {
                 "End the season: publish the world and mods as a download and record the archive"
             }
@@ -231,7 +243,8 @@ impl Permission {
             | Permission::ConsoleEdit
             | Permission::ConsoleUpload
             | Permission::ModsUpload
-            | Permission::EconomyManage => "Game server",
+            | Permission::EconomyManage
+            | Permission::SoftwareUpdate => "Game server",
             Permission::SeasonEnd | Permission::SeasonArchives => "Seasons",
             Permission::PollsManage | Permission::ChatPromptManage | Permission::WikiEdit => {
                 "Community"
@@ -410,6 +423,7 @@ pub mod perm {
         ConsoleUpload,
         ModsUpload,
         EconomyManage,
+        SoftwareUpdate,
         SeasonEnd,
         SeasonArchives,
         PollsManage,
@@ -453,6 +467,7 @@ mod tests {
                 "console.upload",
                 "mods.upload",
                 "economy.manage",
+                "software.update",
                 "season.end",
                 "season.archives",
                 "polls.manage",

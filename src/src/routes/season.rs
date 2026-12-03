@@ -105,6 +105,11 @@ async fn end_season(
 
     // Everything that can be checked before anything long starts.
     let next = request.validate().map_err(AppError::BadRequest)?;
+    if crate::console::software::is_running() {
+        return Err(AppError::Conflict(
+            "The server software is being updated; end the season once that has finished".to_string(),
+        ));
+    }
     let pending_path = state.config.season_pending_path.clone();
 
     // Held until the end is queued or its job has claimed the slot: from then

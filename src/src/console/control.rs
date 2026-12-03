@@ -193,6 +193,10 @@ pub struct PowerJob {
     /// Set when this action is ending a season (one was queued for the next
     /// restart): the season being ended. Its progress is the season job's.
     pub season_end: Option<u32>,
+    /// Set when this action is installing a software update that was queued
+    /// for the next restart: the Arclight version going in. Its progress is
+    /// the update job's (`console::software`).
+    pub software_update: Option<String>,
     started: std::time::Instant,
 }
 
@@ -219,6 +223,7 @@ impl PowerJobs {
             error: None,
             output: None,
             season_end: None,
+            software_update: None,
             started: std::time::Instant::now(),
         };
 

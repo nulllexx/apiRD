@@ -19,7 +19,7 @@ const { createDocument } = require('./dom');
 
 const PAGE = path.join(__dirname, '..', '..', 'private', 'rdadmin.html');
 const MARK_START = '/* --------------------------------------------------------- Economy */';
-const MARK_END = '/* --------------------------------------------------------- Performance */';
+const MARK_END = '/* --------------------------------------------------------- Software */';
 
 const html = fs.readFileSync(PAGE, 'utf8');
 const start = html.indexOf(MARK_START);

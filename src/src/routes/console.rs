@@ -275,8 +275,19 @@ pub(crate) async fn queue_power_action(
             "A season is being ended; the server is started again when that finishes".to_string(),
         ));
     }
-    // A season end queued for the next restart: this is that restart.
+    // Updating the software stops the server, swaps its jar and starts it.
+    if crate::console::software::is_running() {
+        return Err(AppError::Conflict(
+            "The server software is being updated; the server is started again when that finishes".to_string(),
+        ));
+    }
+    // A season end queued for the next restart: this is that restart. It
+    // goes first; a queued software update waits for the restart after.
     if let Some(started) = crate::routes::season::end_queued_season(state, username, action).await? {
+        return Ok(started);
+    }
+    // A software update queued for the next restart: likewise.
+    if let Some(started) = crate::routes::software::install_queued(state, username, action).await? {
         return Ok(started);
     }
 
@@ -457,6 +468,9 @@ async fn power_result(
         "error": tracked.error,
         // This action is ending that season; follow it in the Archives view.
         "seasonEnd": tracked.season_end,
+        // This action is installing that Arclight version; follow it on the
+        // Console's Software line.
+        "softwareUpdate": tracked.software_update,
     })))
 }
 

@@ -84,6 +84,8 @@ pub struct Dependency {
     /// the older `mandatory = true`.
     pub required: bool,
     pub side: DepSide,
+    /// `versionRange`, as written: a Maven range such as `[21.1.152,)`.
+    pub version_range: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -332,7 +334,8 @@ pub fn read_plugins(dir: &Path) -> Vec<(String, u64, PluginMeta)> {
 
 /// A `[[dependencies.*]]` entry as read, before defaults: `(modId, type,
 /// mandatory, side)`.
-type RawDep = (Option<String>, Option<String>, Option<bool>, Option<String>);
+/// `modId`, `type`, `mandatory`, `side`, `versionRange`.
+type RawDep = (Option<String>, Option<String>, Option<bool>, Option<String>, Option<String>);
 
 fn manifest_value(manifest: &str, key: &str) -> Option<String> {
     manifest.lines().find_map(|line| {
@@ -393,7 +396,7 @@ pub fn parse_mods_toml(text: &str) -> ModsToml {
 
     let finish_dep = |dep: &mut Option<RawDep>,
                           out: &mut ModsToml| {
-        if let Some((Some(id), kind, mandatory, side)) = dep.take() {
+        if let Some((Some(id), kind, mandatory, side, version_range)) = dep.take() {
             let required = match kind.as_deref().map(str::to_ascii_lowercase).as_deref() {
                 Some("required") => true,
                 Some(_) => false,
@@ -405,7 +408,7 @@ pub fn parse_mods_toml(text: &str) -> ModsToml {
                 Some("SERVER") => DepSide::Server,
                 _ => DepSide::Both,
             };
-            out.deps.push(Dependency { id, required, side });
+            out.deps.push(Dependency { id, required, side, version_range });
         }
     };
 
@@ -427,7 +430,7 @@ pub fn parse_mods_toml(text: &str) -> ModsToml {
                 mods_seen += 1;
                 Section::Mod(mods_seen - 1)
             } else if header.starts_with("dependencies") && line.starts_with("[[") {
-                dep = Some((None, None, None, None));
+                dep = Some((None, None, None, None, None));
                 Section::Dep
             } else {
                 Section::Other
@@ -470,6 +473,7 @@ pub fn parse_mods_toml(text: &str) -> ModsToml {
                         "type" => d.1 = string,
                         "mandatory" => d.2 = boolean,
                         "side" => d.3 = string,
+                        "versionRange" => d.4 = string,
                         _ => {}
                     }
                 }
@@ -636,6 +640,7 @@ modId="not-a-mod"
 [[dependencies.mekanism]]
     modId="neoforge"
     type="required"
+    versionRange="[21.1.152,)"
     side="SERVER"
 [[dependencies."mekanism"]]
 modId="jei"
@@ -657,9 +662,14 @@ side="CLIENT"
         assert_eq!(
             got.deps,
             [
-                Dependency { id: "neoforge".into(), required: true, side: DepSide::Server },
-                Dependency { id: "jei".into(), required: false, side: DepSide::Both },
-                Dependency { id: "flywheel".into(), required: true, side: DepSide::Client },
+                Dependency {
+                    id: "neoforge".into(),
+                    required: true,
+                    side: DepSide::Server,
+                    version_range: Some("[21.1.152,)".into())
+                },
+                Dependency { id: "jei".into(), required: false, side: DepSide::Both, version_range: None },
+                Dependency { id: "flywheel".into(), required: true, side: DepSide::Client, version_range: None },
             ]
         );
     }
