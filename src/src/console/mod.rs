@@ -22,6 +22,7 @@ pub mod multiverse;
 pub mod players;
 pub mod presence;
 pub mod schedule;
+pub mod software;
 pub mod snbt;
 pub mod stats;
 pub mod tail;

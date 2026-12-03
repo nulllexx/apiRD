@@ -135,12 +135,15 @@ pub fn due(schedule: &Schedule, last: DateTime<Utc>, now: DateTime<Utc>) -> (Vec
 }
 
 /// The chat line for a warning.
-pub fn warning_text(label: &str, season_end: Option<(u32, u32)>) -> String {
-    match season_end {
-        Some((ending, next)) => {
+/// `update` is the Arclight version a queued software update installs. A
+/// queued season end goes first, so then the update isn't mentioned.
+pub fn warning_text(label: &str, season_end: Option<(u32, u32)>, update: Option<&str>) -> String {
+    match (season_end, update) {
+        (Some((ending, next)), _) => {
             format!("say Season {ending} ends in {label}! The server restarts into season {next} on a new world.")
         }
-        None => format!("say The server restarts in {label}."),
+        (None, Some(_)) => format!("say The server restarts in {label} to update its software."),
+        (None, None) => format!("say The server restarts in {label}."),
     }
 }
 
@@ -171,7 +174,7 @@ pub async fn run(state: crate::AppState) {
         if warnings.is_empty() && !restart {
             continue;
         }
-        if crate::season::end::is_running() {
+        if crate::season::end::is_running() || crate::console::software::is_running() {
             continue;
         }
         let running = crate::console::control::status(&state.config.control_dir).await
@@ -186,10 +189,14 @@ pub async fn run(state: crate::AppState) {
             Ok(Some(p)) => Some((p.request.season, p.request.next_season)),
             _ => None,
         };
+        let update = match crate::console::software::read_pending(&state.config).await {
+            Ok(Some(p)) => Some(p.version),
+            _ => None,
+        };
         // One line, however many warnings this tick covers.
         if let Some(label) = warnings.last() {
             if state.rcon.is_configured() {
-                if let Err(e) = state.rcon.execute(&warning_text(label, season_end)).await {
+                if let Err(e) = state.rcon.execute(&warning_text(label, season_end, update.as_deref())).await {
                     log::warn!("restart schedule: couldn't warn players: {}", e.user_message());
                 }
             }
@@ -274,7 +281,13 @@ mod tests {
 
     #[test]
     fn the_warning_says_when_the_season_ends() {
-        assert_eq!(warning_text("5 minutes", None), "say The server restarts in 5 minutes.");
-        assert!(warning_text("1 minute", Some((12, 13))).contains("Season 12 ends in 1 minute"));
+        assert_eq!(warning_text("5 minutes", None, None), "say The server restarts in 5 minutes.");
+        assert!(warning_text("1 minute", Some((12, 13)), None).contains("Season 12 ends in 1 minute"));
+        assert_eq!(
+            warning_text("15 minutes", None, Some("1.0.2-SNAPSHOT-a3e2991")),
+            "say The server restarts in 15 minutes to update its software."
+        );
+        // The season end takes that restart; the update waits for the next.
+        assert!(warning_text("1 minute", Some((12, 13)), Some("1.0.2")).contains("Season 12 ends"));
     }
 }

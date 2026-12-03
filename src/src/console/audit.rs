@@ -64,6 +64,8 @@ pub enum Kind {
     Mods,
     /// Turning the server economy on or off.
     Economy,
+    /// Downloading, installing or rolling back the server software.
+    Software,
 }
 
 impl Kind {
@@ -77,6 +79,7 @@ impl Kind {
             Kind::Season => "season",
             Kind::Mods => "mods",
             Kind::Economy => "economy",
+            Kind::Software => "software",
         }
     }
 }

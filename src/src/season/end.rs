@@ -57,8 +57,8 @@ const MAX_FILES: usize = 2_000_000;
 const COPY_BUFFER: usize = 1024 * 1024;
 /// How long the server gets to stop. The sidecar gives it 180 s before Docker
 /// kills it; this waits a little longer than that.
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
-const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
+pub(crate) const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Highest season number accepted for the next season.
 const MAX_NEXT_SEASON: u32 = 100_000;
 
@@ -632,7 +632,7 @@ fn verify_zip(path: &Path, written: &[(String, u64)]) -> Result<(), String> {
 }
 
 /// Ask the sidecar to start or stop the server and wait for its verdict.
-async fn power(state: &crate::AppState, action: PowerAction, timeout: std::time::Duration) -> Result<(), String> {
+pub(crate) async fn power(state: &crate::AppState, action: PowerAction, timeout: std::time::Duration) -> Result<(), String> {
     let id = control::new_job_id();
     control::request(&state.config.control_dir, action, &id)
         .await

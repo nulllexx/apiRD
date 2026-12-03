@@ -975,6 +975,45 @@
             padding: 20px;
         }
         #seasonEndOverlay.open { display: flex; }
+        /* The software dialog shares the season dialog's frame. */
+        #softwareOverlay {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(6, 8, 12, 0.72) !important;
+            backdrop-filter: blur(2px);
+            z-index: 1300;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+        #softwareOverlay.open { display: flex; }
+        #softwareDialog {
+            background: var(--bg-panel) !important;
+            border: 1px solid var(--line) !important;
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            padding: 24px;
+            width: 100%;
+            max-width: 600px;
+            max-height: calc(100vh - 40px);
+            overflow-y: auto;
+        }
+        #softwareDialog [hidden] { display: none !important; }
+        #softwareTitle { margin: 0 0 12px; font-size: 1.1rem; }
+        #softwareFacts {
+            display: grid;
+            grid-template-columns: max-content minmax(0, 1fr);
+            gap: 6px 14px;
+            margin: 12px 0;
+            font-size: 0.88rem;
+        }
+        #softwareFacts dt { color: var(--text-muted) !important; }
+        #softwareFacts dd { margin: 0; overflow-wrap: anywhere; }
+        #softwareConflicts { margin: 0 0 8px; padding-left: 20px; font-size: 0.85rem; }
+        #softwareButtons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+        #softwareInstall.danger { background: var(--danger) !important; border-color: var(--danger) !important; color: #ffffff !important; }
+        #softwareInstall:disabled { opacity: 0.5; cursor: not-allowed; }
         #seasonEndDialog {
             background: var(--bg-panel) !important;
             border: 1px solid var(--line) !important;
@@ -1350,6 +1389,11 @@
         #economyToggle button { padding: 3px 10px; font-size: 0.8rem; }
         #economyToggle .economy-on { color: var(--ok); font-weight: 600; }
         #economyToggle .economy-off { color: var(--danger); font-weight: 600; }
+        #softwareLine { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -4px 0 12px; font-size: 0.85rem; color: var(--text-muted) !important; }
+        #softwareLine[hidden], #softwareLine button[hidden] { display: none !important; }
+        #softwareLine button { padding: 3px 10px; font-size: 0.8rem; }
+        #softwareVersion { color: var(--text) !important; font-weight: 600; }
+        #softwareLine .software-warning { color: var(--warn) !important; }
 
         #powerControls {
             display: flex;
@@ -2617,6 +2661,18 @@
             <span id="economyError" class="archive-error" role="alert" style="display: none;"></span>
         </div>
 
+        <!-- The server software (Arclight): what runs now, an update queued for
+             the next restart, and one under way. Updating needs software.update. -->
+        <div id="softwareLine" hidden>
+            <i class="fas fa-microchip" aria-hidden="true"></i>
+            <span>Software:</span>
+            <span id="softwareVersion"></span>
+            <span id="softwareSummary" aria-live="polite"></span>
+            <button type="button" id="softwareUpdateButton" hidden>Update&hellip;</button>
+            <button type="button" id="softwareCancelPending" hidden>Don't install</button>
+            <span id="softwareError" class="archive-error" role="alert" style="display: none;"></span>
+        </div>
+
         <div id="statsStrip">
             <div class="stat">
                 <span class="stat-label" id="statTpsLabel">TPS (1m / 5m / 15m)</span>
@@ -3305,6 +3361,49 @@
         <div id="seasonEndButtons">
             <button type="button" id="seasonEndCancel">Cancel</button>
             <button type="button" id="seasonEndConfirm" class="danger" disabled>End season and reset world</button>
+        </div>
+    </div>
+</div>
+
+<!-- Updating or rolling back the server software. Builds come from
+     Arclight's file server, only for the Minecraft version and loader the
+     server already runs (console/software.rs). -->
+<div id="softwareOverlay">
+    <div id="softwareDialog" role="dialog" aria-modal="true" aria-labelledby="softwareTitle">
+        <h3 id="softwareTitle">Update the server software</h3>
+        <p id="softwareIntro" class="season-end-hint"></p>
+        <div class="form-group">
+            <label for="softwareBuild">Version</label>
+            <select id="softwareBuild" class="form-control"></select>
+            <label class="poll-check"><input type="checkbox" id="softwareSnapshots"><span>Show snapshot builds (development versions, not released as stable)</span></label>
+        </div>
+        <p id="softwareChecking" class="season-end-hint" aria-live="polite"></p>
+        <div id="softwareDetails" hidden>
+            <dl id="softwareFacts"></dl>
+            <div id="softwareConflictsBox" hidden>
+                <p id="softwareConflictsText" class="season-end-warning"></p>
+                <ul id="softwareConflicts"></ul>
+                <label class="poll-check"><input type="checkbox" id="softwareIgnoreConflicts"><span>Install it anyway (those mods will stop the server from starting until they are changed)</span></label>
+            </div>
+            <div class="form-group" role="radiogroup" aria-labelledby="softwareWhenLabel">
+                <label id="softwareWhenLabel">When</label>
+                <label class="poll-check"><input type="radio" name="softwareWhen" id="softwareWhenRestart" checked><span>At the next restart &mdash; players keep playing until then</span></label>
+                <label class="poll-check"><input type="radio" name="softwareWhen" id="softwareWhenNow"><span>Now &mdash; save, stop the server, install and start it again</span></label>
+                <small id="softwareWhenHint" class="season-end-hint"></small>
+            </div>
+            <div class="form-group">
+                <label for="softwarePassword">Your password</label>
+                <input type="password" id="softwarePassword" class="form-control" autocomplete="current-password"
+                       aria-describedby="softwarePasswordHint">
+                <small id="softwarePasswordHint" class="season-end-hint">
+                    The server software runs everything, so installing it asks for your password. It is checked, never kept.
+                </small>
+            </div>
+        </div>
+        <p id="softwareDialogError" class="archive-error" role="alert" style="display: none;"></p>
+        <div id="softwareButtons">
+            <button type="button" id="softwareCancel">Cancel</button>
+            <button type="button" id="softwareInstall" class="danger" disabled>Install</button>
         </div>
     </div>
 </div>
@@ -4580,6 +4679,17 @@
             verb = entry.outcome === 'failed' ? ` tried to ${tried} ` :
                    entry.outcome === 'pending' ? ` is changing ` : ` ${done} `;
         }
+        // "install Arclight 1.0.2 now" reads as "installed Arclight 1.0.2 now".
+        if (entry.kind === 'software') {
+            const word = (command.match(/^(install|roll|queue|download|cancel)\b/) || [])[1];
+            if (word) {
+                const past = { install: 'installed', roll: 'rolled', queue: 'queued',
+                               download: 'downloaded', cancel: 'cancelled' }[word];
+                command = command.slice(word.length).trim();
+                verb = entry.outcome === 'failed' ? ` tried to ${word} ` :
+                       entry.outcome === 'pending' ? ` is going to ${word} ` : ` ${past} `;
+            }
+        }
         // "turn the economy on" reads as "turned the economy on".
         if (entry.kind === 'economy') {
             command = command.replace(/^turn /, '');
@@ -4775,6 +4885,7 @@
 
         loadRestartSchedule();
         loadEconomy();
+        loadSoftware();
 
         refreshOnline();
         clearInterval(onlineTimer);
@@ -4837,6 +4948,14 @@
             // in Archives, not here.
             if (data.seasonEnd && !data.done) {
                 appendLine(`── ${action}: this ${action} ends season ${data.seasonEnd}. Follow it in Minecraft Server → Archives ──`, 'lvl-meta');
+                return;
+            }
+
+            // A software update was queued for the next restart, and this is
+            // it. Its progress is on the Software line.
+            if (data.softwareUpdate && !data.done) {
+                appendLine(`── ${action}: this ${action} installs Arclight ${data.softwareUpdate}. Its progress is on the Software line ──`, 'lvl-meta');
+                loadSoftware();
                 return;
             }
 
@@ -5103,6 +5222,379 @@
         if (!button) return;
         economyWired = true;
         button.addEventListener('click', switchEconomy);
+    }
+
+    /* --------------------------------------------------------- Software */
+
+    /* The server software (Arclight). The line under the power buttons says
+       what runs, what is queued for the next restart and how an update is
+       going; anyone watching the console sees it. Update… opens the dialog,
+       which needs software.update: pick an official build (or a jar the
+       server ran before, which is the rollback), check it, and install it now
+       or at the next restart. See console/software.rs. */
+    const SOFTWARE_API = '/api/admin/software';
+    const SOFTWARE_POLL = 3000;
+    // A finished update stays on the line this long.
+    const SOFTWARE_RECENT = 24 * 60 * 60 * 1000;
+    let softwareData = null;
+    let softwareBuilds = [];
+    let softwareChecked = null;
+    let softwareBusy = false;
+    let softwareWired = false;
+    let softwareTimer = null;
+    let softwareFocus = null;
+
+    function softwareEl(id) { return document.getElementById(id); }
+
+    function showSoftwareError(el, message) {
+        if (!el) return;
+        el.textContent = message || '';
+        el.style.display = message ? '' : 'none';
+    }
+
+    function loaderName(loader) {
+        return { neoforge: 'NeoForge', forge: 'Forge', fabric: 'Fabric' }[loader] || loader || '';
+    }
+
+    function describeJar(info) {
+        if (!info) return '';
+        const parts = [];
+        if (info.loader_version) parts.push(`${loaderName(info.loader)} ${info.loader_version}`);
+        if (info.minecraft) parts.push(`Minecraft ${info.minecraft}`);
+        return parts.join(', ');
+    }
+
+    function renderSoftware(data) {
+        const box = softwareEl('softwareLine');
+        if (!box) return;
+        softwareData = data;
+        box.hidden = false;
+        const current = data && data.current;
+        softwareEl('softwareVersion').textContent = current ? `Arclight ${current.version}` : 'unknown';
+
+        const job = data && data.job;
+        const running = !!(job && job.state === 'running');
+        let summary = current ? `— ${describeJar(current)}.` : '';
+        let error = (data && data.problem) || '';
+        if (running) {
+            summary = `— updating to Arclight ${job.to}: ${job.stage_label}…`;
+        } else if (data && data.pending) {
+            const p = data.pending;
+            summary += ` Arclight ${p.version} will be installed at the next restart`;
+            if (data.next_restart) summary += ` (${formatWhen(data.next_restart)})`;
+            summary += `, queued by ${p.queued_by}.`;
+            if (data.season_end_queued) summary += ' The next restart ends the season, so it waits for the one after.';
+        } else if (job && job.finished_at && Date.now() - new Date(job.finished_at).getTime() < SOFTWARE_RECENT) {
+            if (job.state === 'done') {
+                summary += ` Updated to Arclight ${job.to} by ${job.by} ${formatWhen(job.finished_at)}.`;
+                if (job.warning) error = job.warning;
+            } else {
+                error = `The update to Arclight ${job.to} failed: ${job.error || 'no reason was given'}`;
+            }
+        }
+        if (data && data.pending_error) error = `The queued update can't be read: ${data.pending_error}`;
+        softwareEl('softwareSummary').textContent = summary;
+        showSoftwareError(softwareEl('softwareError'), error);
+
+        const allowed = canAccess('software.update');
+        const update = softwareEl('softwareUpdateButton');
+        update.hidden = !allowed;
+        update.disabled = running || softwareBusy;
+        const cancel = softwareEl('softwareCancelPending');
+        cancel.hidden = !(allowed && data && data.pending && !running);
+        cancel.disabled = softwareBusy;
+
+        clearTimeout(softwareTimer);
+        softwareTimer = running ? setTimeout(loadSoftware, SOFTWARE_POLL) : null;
+    }
+
+    async function loadSoftware() {
+        wireSoftware();
+        try {
+            const res = await fetch(SOFTWARE_API, { credentials: 'include' });
+            if (!res.ok) return;
+            renderSoftware(await res.json());
+        } catch (_) { /* the line simply stays as it was */ }
+    }
+
+    async function softwareRequest(url, method, body) {
+        const res = await fetch(url, {
+            method,
+            credentials: 'include',
+            headers: Object.assign({ 'X-RD-Panel': '1' }, body ? { 'Content-Type': 'application/json' } : {}),
+            body: body ? JSON.stringify(body) : undefined
+        });
+        let data = null;
+        try { data = await res.json(); } catch (_) { /* empty */ }
+        if (!res.ok) throw new Error((data && (data.error || data.message)) || `The server answered ${res.status}`);
+        return data;
+    }
+
+    async function cancelPendingSoftware() {
+        if (softwareBusy || !softwareData || !softwareData.pending) return;
+        const ok = await askConfirm({
+            title: "Don't install the update?",
+            body: `Arclight ${softwareData.pending.version} won't be installed at the next restart. The server keeps running Arclight ${softwareData.current ? softwareData.current.version : 'as it is'}.`,
+            confirmLabel: "Don't install"
+        });
+        if (!ok) return;
+        softwareBusy = true;
+        renderSoftware(softwareData);
+        try {
+            await softwareRequest(`${SOFTWARE_API}/pending`, 'DELETE');
+            softwareBusy = false;
+            await loadSoftware();
+        } catch (err) {
+            softwareBusy = false;
+            renderSoftware(softwareData);
+            showSoftwareError(softwareEl('softwareError'), err.message || 'Could not reach the server');
+        }
+    }
+
+    /* ---- the dialog */
+
+    function softwareOption(value, label, disabled) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        if (disabled) opt.disabled = true;
+        return opt;
+    }
+
+    function renderBuildOptions() {
+        const select = softwareEl('softwareBuild');
+        const keep = select.value;
+        select.textContent = '';
+        select.appendChild(softwareOption('', 'Choose a version…'));
+        const current = softwareData && softwareData.current;
+        const currentSha = current ? current.sha1 : null;
+
+        const backups = ((softwareData && softwareData.backups) || []).filter(b => b.sha1 !== currentSha);
+        if (backups.length) {
+            const group = document.createElement('optgroup');
+            group.label = 'Versions this server ran before (roll back)';
+            for (const b of backups) {
+                const when = b.replaced_at ? `, replaced ${formatWhen(b.replaced_at)}` : '';
+                group.appendChild(softwareOption(b.sha1, `${b.version} — ${describeJar(b)}${when}`));
+            }
+            select.appendChild(group);
+        }
+
+        const snapshots = softwareEl('softwareSnapshots').checked;
+        const shown = softwareBuilds.filter(b => b.stable || snapshots || b.current);
+        const group = document.createElement('optgroup');
+        group.label = snapshots ? 'Arclight builds, newest first' : 'Arclight stable releases, newest first';
+        for (const b of shown) {
+            const kind = b.stable ? 'stable' : 'snapshot';
+            const label = `${b.name} — ${kind}, ${formatWhen(b.published)}${b.current ? ' (running now)' : ''}`;
+            group.appendChild(softwareOption(b.sha1, label, b.current));
+        }
+        if (!shown.length) group.appendChild(softwareOption('', 'No builds listed', true));
+        select.appendChild(group);
+        if (keep && Array.from(select.querySelectorAll('option')).some(o => o.value === keep && !o.disabled)) {
+            select.value = keep;
+        } else {
+            select.value = '';
+        }
+    }
+
+    function softwareWhenNow() {
+        return softwareEl('softwareWhenNow').checked;
+    }
+
+    function updateSoftwareInstall() {
+        const button = softwareEl('softwareInstall');
+        const now = softwareWhenNow();
+        const rollback = softwareChecked && softwareChecked.origin === 'backup';
+        const verb = rollback ? 'Roll back' : 'Install';
+        button.textContent = now ? `${verb} now (restarts the server)` : `${verb} at the next restart`;
+        const conflicts = (softwareChecked && softwareChecked.conflicts) || [];
+        button.disabled = softwareBusy
+            || !softwareChecked || !!softwareChecked.problem
+            || !softwareEl('softwarePassword').value
+            || (conflicts.length > 0 && !softwareEl('softwareIgnoreConflicts').checked);
+
+        let hint = now
+            ? 'Players are warned, the world is saved and everyone is disconnected while the server restarts. The first start on a new version also installs its NeoForge, which takes a few minutes longer.'
+            : 'Installed by the next restart: a scheduled one, or Restart in the Console. A Stop installs it too and leaves the server down.';
+        if (!now && softwareData && softwareData.next_restart) {
+            hint += ` The next scheduled restart is ${formatWhen(softwareData.next_restart)}.`;
+        }
+        if (!now && softwareData && softwareData.season_end_queued) {
+            hint += ' A season end is queued for the next restart; the update waits for the one after it.';
+        }
+        softwareEl('softwareWhenHint').textContent = hint;
+    }
+
+    function renderChecked(result) {
+        softwareChecked = result;
+        const details = softwareEl('softwareDetails');
+        const facts = softwareEl('softwareFacts');
+        facts.textContent = '';
+        const add = (label, value) => {
+            const dt = document.createElement('dt');
+            dt.textContent = label;
+            const dd = document.createElement('dd');
+            dd.textContent = value;
+            facts.appendChild(dt);
+            facts.appendChild(dd);
+        };
+        const build = result && result.build;
+        const current = result && result.current;
+        if (build) {
+            const from = current ? current.version : 'unknown';
+            add('Arclight', `${from} → ${build.version}`);
+            const loader = loaderName(build.loader);
+            if (build.loader_version) {
+                const before = current && current.loader_version ? current.loader_version : 'unknown';
+                add(loader, before === build.loader_version ? `${build.loader_version} (unchanged)` : `${before} → ${build.loader_version}`);
+            }
+            add('Minecraft', build.minecraft);
+            add('Kind', result.origin === 'backup'
+                ? 'A version this server ran before (rollback)'
+                : (/snapshot/i.test(build.version) ? 'Snapshot: a development build, not released as stable' : 'Stable release'));
+            add('SHA-256', build.sha256);
+        }
+        const conflicts = (result && result.conflicts) || [];
+        softwareEl('softwareConflictsBox').hidden = conflicts.length === 0;
+        if (conflicts.length) {
+            softwareEl('softwareConflictsText').textContent =
+                `${conflicts.length === 1 ? 'This mod doesn’t' : 'These mods don’t'} accept ${loaderName(build && build.loader)} ${build && build.loader_version}, so the server wouldn't start with ${conflicts.length === 1 ? 'it' : 'them'}:`;
+            const list = softwareEl('softwareConflicts');
+            list.textContent = '';
+            for (const c of conflicts) {
+                const li = document.createElement('li');
+                li.textContent = `${c.name} (${c.file}) needs ${c.needs}`;
+                list.appendChild(li);
+            }
+        }
+        softwareEl('softwareIgnoreConflicts').checked = false;
+        details.hidden = !build || !!(result && result.problem);
+        showSoftwareError(softwareEl('softwareDialogError'), (result && result.problem) || '');
+        updateSoftwareInstall();
+    }
+
+    async function checkSelectedBuild() {
+        const sha1 = softwareEl('softwareBuild').value;
+        softwareChecked = null;
+        softwareEl('softwareDetails').hidden = true;
+        showSoftwareError(softwareEl('softwareDialogError'), '');
+        updateSoftwareInstall();
+        if (!sha1) {
+            softwareEl('softwareChecking').textContent = '';
+            return;
+        }
+        const onHand = ((softwareData && softwareData.backups) || []).some(b => b.sha1 === sha1)
+            || softwareBuilds.some(b => b.sha1 === sha1 && b.on_hand);
+        softwareEl('softwareChecking').textContent = onHand ? 'Checking it…' : 'Downloading and checking it…';
+        try {
+            const result = await softwareRequest(`${SOFTWARE_API}/check`, 'POST', { sha1 });
+            // Another version may have been picked meanwhile.
+            if (softwareEl('softwareBuild').value !== sha1) return;
+            softwareEl('softwareChecking').textContent = '';
+            renderChecked(result);
+        } catch (err) {
+            if (softwareEl('softwareBuild').value !== sha1) return;
+            softwareEl('softwareChecking').textContent = '';
+            showSoftwareError(softwareEl('softwareDialogError'), err.message || 'Could not check that version');
+        }
+    }
+
+    async function openSoftwareDialog() {
+        if (!canAccess('software.update')) return;
+        const overlay = softwareEl('softwareOverlay');
+        softwareFocus = document.activeElement;
+        overlay.classList.add('open');
+        softwareChecked = null;
+        softwareBuilds = [];
+        softwareEl('softwareDetails').hidden = true;
+        softwareEl('softwarePassword').value = '';
+        softwareEl('softwareWhenRestart').checked = true;
+        softwareEl('softwareWhenNow').checked = false;
+        softwareEl('softwareChecking').textContent = 'Looking up Arclight builds…';
+        showSoftwareError(softwareEl('softwareDialogError'), '');
+        const current = softwareData && softwareData.current;
+        const expected = softwareData && softwareData.expected;
+        softwareEl('softwareIntro').textContent = (current
+            ? `The server runs Arclight ${current.version} (${describeJar(current)}). `
+            : 'The server’s current version can’t be read. ')
+            + `Only official Arclight builds for Minecraft ${expected ? expected.minecraft : '?'} (${loaderName(expected && expected.loader)}) are offered, and the jar being replaced is kept so you can roll back.`;
+        renderBuildOptions();
+        updateSoftwareInstall();
+        softwareEl('softwareBuild').focus();
+        try {
+            const data = await softwareRequest(`${SOFTWARE_API}/builds`, 'GET');
+            if (!overlay.classList.contains('open')) return;
+            softwareBuilds = (data && data.builds) || [];
+            softwareEl('softwareChecking').textContent = '';
+        } catch (err) {
+            softwareEl('softwareChecking').textContent = '';
+            showSoftwareError(softwareEl('softwareDialogError'),
+                `${err.message || 'The build list could not be loaded'}. Versions this server ran before can still be installed.`);
+        }
+        renderBuildOptions();
+    }
+
+    function closeSoftwareDialog() {
+        const overlay = softwareEl('softwareOverlay');
+        if (!overlay) return;
+        overlay.classList.remove('open');
+        softwareEl('softwarePassword').value = '';
+        softwareChecked = null;
+        if (softwareFocus && typeof softwareFocus.focus === 'function') softwareFocus.focus();
+    }
+
+    async function installSoftware() {
+        if (softwareBusy || !softwareChecked || !softwareChecked.build) return;
+        const now = softwareWhenNow();
+        const version = softwareChecked.build.version;
+        if (now) {
+            const ok = await askConfirm({
+                title: `Install Arclight ${version} now?`,
+                body: 'The world is saved and the server restarts straight away. Everyone online will be disconnected for a few minutes.',
+                confirmLabel: 'Install now',
+                danger: true
+            });
+            if (!ok) return;
+        }
+        softwareBusy = true;
+        updateSoftwareInstall();
+        showSoftwareError(softwareEl('softwareDialogError'), '');
+        try {
+            await softwareRequest(`${SOFTWARE_API}/install`, 'POST', {
+                sha1: softwareChecked.build.sha1,
+                when: now ? 'now' : 'restart',
+                password: softwareEl('softwarePassword').value,
+                ignore_conflicts: softwareEl('softwareIgnoreConflicts').checked
+            });
+            softwareBusy = false;
+            closeSoftwareDialog();
+            await loadSoftware();
+        } catch (err) {
+            softwareBusy = false;
+            updateSoftwareInstall();
+            showSoftwareError(softwareEl('softwareDialogError'), err.message || 'Could not reach the server');
+        }
+    }
+
+    function wireSoftware() {
+        if (softwareWired) return;
+        const update = softwareEl('softwareUpdateButton');
+        const overlay = softwareEl('softwareOverlay');
+        if (!update || !overlay) return;
+        softwareWired = true;
+        update.addEventListener('click', openSoftwareDialog);
+        softwareEl('softwareCancelPending').addEventListener('click', cancelPendingSoftware);
+        softwareEl('softwareCancel').addEventListener('click', closeSoftwareDialog);
+        softwareEl('softwareInstall').addEventListener('click', installSoftware);
+        softwareEl('softwareBuild').addEventListener('change', checkSelectedBuild);
+        softwareEl('softwareSnapshots').addEventListener('change', renderBuildOptions);
+        softwareEl('softwarePassword').addEventListener('input', updateSoftwareInstall);
+        softwareEl('softwareIgnoreConflicts').addEventListener('change', updateSoftwareInstall);
+        softwareEl('softwareWhenNow').addEventListener('change', updateSoftwareInstall);
+        softwareEl('softwareWhenRestart').addEventListener('change', updateSoftwareInstall);
+        overlay.addEventListener('click', e => { if (e.target === overlay && !softwareBusy) closeSoftwareDialog(); });
+        overlay.addEventListener('keydown', e => { if (e.key === 'Escape' && !softwareBusy) closeSoftwareDialog(); });
     }
 
     /* --------------------------------------------------------- Performance */
