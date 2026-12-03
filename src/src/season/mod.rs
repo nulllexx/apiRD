@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod client_mods;
+pub mod client_only;
 pub mod end;
 pub mod pending;
 pub mod mods;

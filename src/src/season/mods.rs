@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
@@ -273,15 +273,20 @@ pub fn read_mods(dir: &Path, minecraft: Option<&str>) -> Vec<ModInfo> {
 /// changed. Reading every jar takes a while, and the public download page
 /// asks on every visit.
 pub fn read_mods_cached(dir: &Path, minecraft: Option<&str>) -> Vec<ModInfo> {
-    static CACHE: Mutex<Option<(String, Vec<ModInfo>)>> = Mutex::new(None);
-    let key = format!("{}|{}|{}", dir.display(), minecraft.unwrap_or(""), fingerprint(dir));
-    if let Some((k, mods)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        if *k == key {
-            return mods.clone();
-        }
+    // One entry per folder: the server's mods and the client-only ones are
+    // both read on every visit to the download page.
+    static CACHE: Mutex<Vec<(PathBuf, String, Vec<ModInfo>)>> = Mutex::new(Vec::new());
+    let key = format!("{}|{}", minecraft.unwrap_or(""), fingerprint(dir));
+    if let Some((_, _, mods)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(d, k, _)| d == dir && *k == key) {
+        return mods.clone();
     }
     let mods = read_mods(dir, minecraft);
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, mods.clone()));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(d, _, _)| d != dir);
+    cache.push((dir.to_path_buf(), key, mods.clone()));
+    if cache.len() > 8 {
+        cache.remove(0);
+    }
     mods
 }
 

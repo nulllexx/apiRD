@@ -115,6 +115,10 @@ pub struct AppConfig {
     /// The "download every mod" zip for the website, built when the mod list
     /// changes. Derived data: safe to delete at any time.
     pub mod_bundle_dir: String,
+    /// Client-only mods: jars players need that the server must not run
+    /// (`season::client_only`). Listed on the website's mod page straight
+    /// away. Must be outside the server directory and the website.
+    pub client_mods_dir: String,
     /// The jar the Minecraft container runs (`CUSTOM_SERVER` in
     /// docker-compose.yml). Replaced by a software update.
     pub software_jar_path: String,
@@ -319,6 +323,10 @@ impl AppConfig {
             mod_bundle_dir: optional(
                 "MOD_BUNDLE_DIR",
                 "/home/useradmin/api/mainapi/data/mod-bundles",
+            ),
+            client_mods_dir: optional(
+                "CLIENT_MODS_DIR",
+                "/home/useradmin/api/mainapi/data/client-mods",
             ),
             software_jar_path: optional("SOFTWARE_JAR_PATH", "/mcserver/software.jar"),
             software_dir: optional(

@@ -89,6 +89,12 @@ function buildPage() {
     const upload = el('div', 'seasonModsUpload', staging, { hidden: true });
     for (const id of ['seasonModsFileMods', 'seasonModsFilePlugins', 'seasonModsPassword']) el('input', id, upload);
     el('button', 'seasonModsUploadButton', upload);
+    const clientBox = el('details', 'seasonClientModsBox', staging);
+    for (const id of ['seasonClientModsLabel', 'seasonClientModsStatus']) el('p', id, clientBox);
+    el('ul', 'seasonClientModsList', clientBox);
+    const clientUpload = el('div', 'seasonClientModsUpload', clientBox, { hidden: true });
+    for (const id of ['seasonClientModsFile', 'seasonClientModsPassword']) el('input', id, clientUpload);
+    el('button', 'seasonClientModsUploadButton', clientUpload);
     el('button', 'seasonEndCancel', overlay);
     el('button', 'seasonEndConfirm', overlay);
     return doc;
@@ -450,7 +456,8 @@ const modsOverview = (over = {}) => Object.assign({
                     sha256: 'a'.repeat(56) + 'deadbeef', uploaded_by: 'bako', replaces: ['create-6.0.6.jar'] }],
         removals: [{ kind: 'plugins', file: 'EssentialsX-2.21.jar', by: 'bako', at: 'x' }],
     },
-    sides_error: null, frozen: null, can_change: true, limits: { max_jar_bytes: 1000, max_staged: 300 },
+    client_only: [{ name: '<b>Siege</b> Client', version: '1.33', file: '[1.21.1-neoforge]-Siege-Client-1.33.jar', size: 2048, ids: ['siegeclient'] }],
+    sides_error: null, frozen: null, can_change: true, limits: { max_jar_bytes: 1000, max_staged: 300, max_client_only: 200 },
 }, over);
 
 function modsSetup(over = {}, options = {}) {
@@ -555,6 +562,51 @@ test('a choice of who needs a mod, a removal, and taking an upload back each sen
     await tick();
     const unstage = sent.find(s => s.init.method === 'DELETE');
     assert.equal(unstage.url, '/api/admin/mods/staged/mods/create-6.0.7.jar');
+});
+
+test('client-only mods are listed as text, and can be added and removed even while a season end is queued', async () => {
+    const { doc, sent, run, ctx } = modsSetup({ frozen: 'A season end is queued for the next restart.' }, {
+        respond: (url, init) => (init.method === 'POST' || init.method === 'DELETE')
+            ? json(init.method === 'POST' ? { uploaded: {}, overview: modsOverview() } : modsOverview())
+            : json({ job: null }),
+    });
+    await run('openSeasonEnd()');
+    await tick();
+    assert.equal(doc.getElementById('seasonModsUpload').hidden, true, 'next season\'s uploads are frozen');
+    assert.equal(doc.getElementById('seasonClientModsUpload').hidden, false, 'client-only uploads are not');
+    assert.equal(doc.getElementById('seasonClientModsLabel').textContent, 'Client-only mods for players: 1');
+    const list = doc.getElementById('seasonClientModsList');
+    assert.equal(list.querySelectorAll('b').length, 0, 'names are text');
+    assert.match(list.textContent, /<b>Siege<\/b> Client 1\.33 \(\[1\.21\.1-neoforge\]-Siege-Client-1\.33\.jar, 2048 B\)/);
+
+    doc.getElementById('seasonClientModsFile').files = [{ name: 'minimap.jar', size: 10 }];
+    doc.getElementById('seasonClientModsPassword').value = 'correct horse';
+    await run('uploadClientOnlyMods()');
+    const post = sent.find(s => s.init.method === 'POST');
+    assert.equal(post.url, '/api/admin/mods/staged/client');
+    assert.equal(post.init.headers['X-RD-Panel'], '1');
+    assert.deepEqual(post.init.body.entries.map(e => e[0]), ['password', 'file']);
+    assert.match(doc.getElementById('seasonClientModsStatus').textContent, /Added 1 client-only jar for players/);
+    assert.equal(doc.getElementById('seasonClientModsPassword').value, '', 'the password is not kept');
+
+    ctx.answer = false;
+    doc.getElementById('seasonClientModsList').querySelectorAll('button')[0].dispatch('click');
+    await tick();
+    assert.equal(sent.filter(s => s.init.method === 'DELETE').length, 0, 'not without confirming');
+    ctx.answer = true;
+    doc.getElementById('seasonClientModsList').querySelectorAll('button')[0].dispatch('click');
+    await tick();
+    await tick();
+    const del = sent.find(s => s.init.method === 'DELETE');
+    assert.equal(del.url, '/api/admin/mods/client/%5B1.21.1-neoforge%5D-Siege-Client-1.33.jar');
+});
+
+test('without mods.upload, client-only mods are only listed', async () => {
+    const { doc, run } = modsSetup({ can_change: false });
+    await run('openSeasonEnd()');
+    await tick();
+    assert.equal(doc.getElementById('seasonClientModsUpload').hidden, true);
+    assert.equal(doc.getElementById('seasonClientModsList').querySelectorAll('button').length, 0);
 });
 
 test('without mods.upload, or while a season end is queued, the staged mods can only be looked at', async () => {
