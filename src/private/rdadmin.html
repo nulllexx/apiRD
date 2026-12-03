@@ -1185,6 +1185,85 @@
         #seasonPendingDetail { margin: 6px 0 10px; color: var(--text-muted) !important; font-size: 0.88rem; }
         #seasonPendingButtons { display: flex; flex-wrap: wrap; gap: 8px; }
 
+        /* Applying mods mid-season: the season job card's look, its own ids. */
+        #modsJob { padding: 18px 20px; }
+        #modsJobHead { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+        #modsJobPercent { font-variant-numeric: tabular-nums; color: var(--text-muted) !important; }
+        #modsJobBar {
+            height: 10px;
+            border-radius: 999px;
+            background: var(--bg-raised) !important;
+            border: 1px solid var(--line) !important;
+            overflow: hidden;
+        }
+        #modsJobFill {
+            height: 100%;
+            width: 0;
+            background: var(--accent) !important;
+            transition: width 0.4s ease;
+        }
+        #modsJob.done #modsJobFill { background: var(--ok) !important; }
+        #modsJob.failed #modsJobFill { background: var(--danger) !important; }
+        #modsJobDetail {
+            margin: 8px 0 10px;
+            font-size: 0.8rem;
+            color: var(--text-muted) !important;
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+        }
+        #modsJobStages { margin: 0; padding: 0; list-style: none; font-size: 0.85rem; }
+        #modsJobStages li { display: flex; align-items: center; gap: 8px; padding: 2px 0; color: var(--text-faint) !important; }
+        #modsJobStages li i { width: 16px; text-align: center; }
+        #modsJobStages li.done { color: var(--text-muted) !important; }
+        #modsJobStages li.done i { color: var(--ok) !important; }
+        #modsJobStages li.current { color: var(--text) !important; font-weight: 600; }
+        #modsJobStages li.current i { color: var(--accent) !important; }
+        #modsJobStages li.failed { color: var(--danger) !important; }
+        #modsJobNotes { margin: 8px 0 0; padding-left: 18px; font-size: 0.8rem; }
+        #modsJobNotes li { color: var(--warn) !important; }
+        #modsJobResult { margin: 10px 0 0; font-size: 0.88rem; }
+        #modsJobResult a { margin-right: 14px; }
+        #modsJob.failed #modsJobResult { color: var(--danger) !important; }
+        #modsJob[hidden], #modsQueued[hidden], #modsJob [hidden] { display: none !important; }
+        #modsJobButtons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+        #modsQueued { padding: 18px 20px; border-left: 3px solid var(--warn) !important; }
+        #modsQueuedDetail { margin: 6px 0 10px; color: var(--text-muted) !important; font-size: 0.88rem; }
+        #modsQueuedButtons { display: flex; flex-wrap: wrap; gap: 8px; }
+
+        /* Mods & plugins dialog: the season dialog's frame. The staged mods
+           section is moved into it while it is open. */
+        #modsOverlay {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(6, 8, 12, 0.72) !important;
+            backdrop-filter: blur(2px);
+            z-index: 1300;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+        #modsOverlay.open { display: flex; }
+        #modsDialog {
+            background: var(--bg-panel) !important;
+            border: 1px solid var(--line) !important;
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            padding: 24px;
+            width: 100%;
+            max-width: 680px;
+            max-height: calc(100vh - 40px);
+            overflow-y: auto;
+        }
+        #modsDialog [hidden] { display: none !important; }
+        #modsTitle { margin: 0 0 12px; font-size: 1.1rem; }
+        #modsButtons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+        #seasonModsApply, #seasonModsUndo { margin-top: 18px; padding-top: 4px; border-top: 1px solid var(--line) !important; }
+        #seasonModsApplyWarnings { margin: 0 0 10px; padding-left: 18px; font-size: 0.85rem; }
+        #seasonModsApplyWarnings li { color: var(--warn) !important; margin: 3px 0; }
+        #seasonModsApplyButton.danger, #seasonModsUndoButton { background: var(--danger) !important; border-color: var(--danger) !important; color: #ffffff !important; }
+        #seasonModsApplyButton:disabled, #seasonModsUndoButton:disabled { opacity: 0.5; cursor: not-allowed; }
+
         /* Item tooltip, drawn the way the game draws one.
 
            Replaces a `title` attribute, which had two problems: it cannot show
@@ -2859,6 +2938,9 @@
             <div id="archivesToolbar">
                 <h2>Season archives</h2>
                 <span class="spacer"></span>
+                <button type="button" id="modsOpen" hidden>
+                    <i class="fas fa-puzzle-piece" aria-hidden="true"></i> Mods &amp; plugins&hellip;
+                </button>
                 <button type="button" id="seasonEndOpen" class="btn-danger" hidden>
                     <i class="fas fa-flag-checkered" aria-hidden="true"></i> End season&hellip;
                 </button>
@@ -2902,6 +2984,37 @@
                 <ol id="seasonJobStages"></ol>
                 <ul id="seasonJobNotes"></ul>
                 <p id="seasonJobResult"></p>
+            </section>
+
+            <!-- Staged mods and plugins queued to be applied mid-season at the
+                 next restart (season/apply.rs). -->
+            <section id="modsQueued" class="card" hidden aria-live="polite">
+                <strong id="modsQueuedTitle">The staged mods and plugins are applied at the next restart</strong>
+                <p id="modsQueuedDetail"></p>
+                <p id="modsQueuedError" class="archive-error" role="alert" style="display: none;"></p>
+                <div id="modsQueuedButtons">
+                    <button type="button" id="modsQueuedOpen">Review&hellip;</button>
+                    <button type="button" id="modsQueuedCancel">Don't apply</button>
+                </div>
+            </section>
+
+            <!-- Applying them, or undoing the last apply: running, or the last one. -->
+            <section id="modsJob" class="card" hidden aria-live="polite">
+                <div id="modsJobHead">
+                    <strong id="modsJobTitle"></strong>
+                    <span id="modsJobPercent"></span>
+                </div>
+                <div id="modsJobBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-labelledby="modsJobTitle">
+                    <div id="modsJobFill"></div>
+                </div>
+                <p id="modsJobDetail"></p>
+                <ol id="modsJobStages"></ol>
+                <ul id="modsJobNotes"></ul>
+                <p id="modsJobWarning" class="season-end-warning" hidden></p>
+                <p id="modsJobResult"></p>
+                <div id="modsJobButtons" hidden>
+                    <button type="button" id="modsJobUndo" class="btn-danger">Undo this apply&hellip;</button>
+                </div>
             </section>
 
             <p id="archivesNote" class="page-hint" style="display: none;"></p>
@@ -3309,7 +3422,10 @@
                 <small id="seasonEndSeedHint" class="season-end-hint"></small>
             </div>
             <!-- The next season's mods and plugins: staged here, installed by the
-                 season end while the server is down. Uploading needs mods.upload. -->
+                 season end while the server is down, or applied mid-season from
+                 the Mods & plugins dialog, which this section moves into while
+                 it is open. Uploading needs mods.upload. -->
+            <div id="seasonModsSlot">
             <section id="seasonModsSection" hidden aria-labelledby="seasonModsHeading">
                 <h4 class="season-end-heading" id="seasonModsHeading">Next season's mods &amp; plugins</h4>
                 <p id="seasonModsIntro" class="season-end-hint"></p>
@@ -3375,8 +3491,46 @@
                     <button type="button" id="seasonModsUploadButton">Stage for next season</button>
                     <p id="seasonModsStatus" class="season-end-hint" aria-live="polite"></p>
                 </div>
+                <!-- Applying the staged changes mid-season; only in the Mods &
+                     plugins dialog, since ending the season installs them anyway. -->
+                <div id="seasonModsApply" hidden>
+                    <h4 class="season-end-heading">Apply now, mid-season</h4>
+                    <p id="seasonModsApplyIntro" class="season-end-hint"></p>
+                    <ul id="seasonModsApplyWarnings"></ul>
+                    <p id="seasonModsApplyBlocked" class="season-end-warning" hidden></p>
+                    <div id="seasonModsApplyForm">
+                        <div class="form-group" role="radiogroup" aria-labelledby="seasonModsApplyWhenLabel">
+                            <label id="seasonModsApplyWhenLabel">When</label>
+                            <label class="poll-check"><input type="radio" name="seasonModsApplyWhen" id="seasonModsApplyRestart" checked><span>At the next restart &mdash; players keep playing until then</span></label>
+                            <label class="poll-check"><input type="radio" name="seasonModsApplyWhen" id="seasonModsApplyNow"><span>Now &mdash; stop the server, apply, and start it again</span></label>
+                            <small id="seasonModsApplyWhenHint" class="season-end-hint"></small>
+                        </div>
+                        <label class="poll-check" id="seasonModsApplyAckLabel" hidden>
+                            <input type="checkbox" id="seasonModsApplyAck">
+                            <span>I understand. What a removed mod added to the world is lost, unless the world is restored from the snapshot.</span>
+                        </label>
+                        <div class="form-group">
+                            <label for="seasonModsApplyPassword">Your password</label>
+                            <input type="password" id="seasonModsApplyPassword" class="form-control" autocomplete="current-password">
+                        </div>
+                        <button type="button" id="seasonModsApplyButton">Apply at the next restart</button>
+                    </div>
+                    <p id="seasonModsApplyStatus" class="season-end-hint" aria-live="polite"></p>
+                </div>
+                <!-- Undoing the last apply this season. -->
+                <div id="seasonModsUndo" hidden>
+                    <h4 class="season-end-heading">Undo the last apply</h4>
+                    <p id="seasonModsUndoDetail" class="season-end-hint"></p>
+                    <div class="form-group">
+                        <label for="seasonModsUndoPassword">Your password</label>
+                        <input type="password" id="seasonModsUndoPassword" class="form-control" autocomplete="current-password">
+                    </div>
+                    <button type="button" id="seasonModsUndoButton">Undo it now</button>
+                </div>
+                <p id="seasonModsSnapshots" class="season-end-hint" hidden></p>
                 <p id="seasonModsError" class="archive-error" role="alert" style="display: none;"></p>
             </section>
+            </div>
             <div class="form-group" role="radiogroup" aria-labelledby="seasonEndWhenLabel">
                 <label id="seasonEndWhenLabel">When</label>
                 <label class="poll-check"><input type="radio" name="seasonEndWhen" id="seasonEndWhenRestart" checked><span>At the next restart &mdash; players keep playing until then</span></label>
@@ -3393,6 +3547,19 @@
         <div id="seasonEndButtons">
             <button type="button" id="seasonEndCancel">Cancel</button>
             <button type="button" id="seasonEndConfirm" class="danger" disabled>End season and reset world</button>
+        </div>
+    </div>
+</div>
+
+<!-- Mods & plugins: the staged changes (the section is moved in from the
+     End season dialog while this is open), applying them mid-season, and
+     undoing the last apply (season/apply.rs). -->
+<div id="modsOverlay">
+    <div id="modsDialog" role="dialog" aria-modal="true" aria-labelledby="modsTitle">
+        <h3 id="modsTitle">Mods &amp; plugins</h3>
+        <div id="modsDialogSlot"></div>
+        <div id="modsButtons">
+            <button type="button" id="modsClose">Close</button>
         </div>
     </div>
 </div>
@@ -7943,8 +8110,18 @@
     const seasonJobBox = document.getElementById('seasonJob');
     const seasonPendingBox = document.getElementById('seasonPending');
     const seasonEndOverlay = document.getElementById('seasonEndOverlay');
+    const modsOverlay = document.getElementById('modsOverlay');
+    const modsOpenButton = document.getElementById('modsOpen');
 
     let archivesInited = false;
+    /* Whether the staged mods section is in the Mods & plugins dialog (it can
+       apply them) rather than in End season. */
+    let modsDialogOpen = false;
+    let modsFocus = null;
+    let modsJobTimer = null;
+    let modsJobState = null;
+    /* The `apply` part of the last mods answer: queued, job, last, snapshots. */
+    let modsApply = null;
     /* What the editor holds: { create, season, version }, or null. */
     let archiveEditing = null;
     let seasonPlan = null;
@@ -7997,6 +8174,7 @@
 
     function applyArchivesPermissions() {
         if (seasonEndOpenButton) seasonEndOpenButton.hidden = !canAccess('season.end');
+        if (modsOpenButton) modsOpenButton.hidden = !(canAccess('mods.upload') || canAccess('season.end'));
         if (archiveNewButton) archiveNewButton.hidden = !canAccess('season.archives');
         if (archiveTableWrap) archiveTableWrap.hidden = !canAccess('season.archives');
     }
@@ -8338,6 +8516,7 @@
 
     async function openSeasonEnd() {
         if (!canAccess('season.end') || !seasonEndOverlay) return;
+        placeSeasonMods(false);
         seasonPlan = null;
         seasonEndFocus = document.activeElement;
         seasonEndOverlay.classList.add('open');
@@ -8628,10 +8807,15 @@
         if (section) section.hidden = !(canAccess('mods.upload') || canAccess('season.end'));
         const status = byId('seasonModsStatus');
         if (status) status.textContent = '';
-        for (const id of ['seasonModsPassword', 'seasonClientModsPassword']) {
+        for (const id of ['seasonModsPassword', 'seasonClientModsPassword', 'seasonModsApplyPassword', 'seasonModsUndoPassword']) {
             if (byId(id)) byId(id).value = '';
         }
-        if (byId('seasonClientModsStatus')) byId('seasonClientModsStatus').textContent = '';
+        for (const id of ['seasonClientModsStatus', 'seasonModsApplyStatus']) {
+            if (byId(id)) byId(id).textContent = '';
+        }
+        if (byId('seasonModsApplyAck')) byId('seasonModsApplyAck').checked = false;
+        if (byId('seasonModsApplyRestart')) byId('seasonModsApplyRestart').checked = true;
+        if (byId('seasonModsApplyNow')) byId('seasonModsApplyNow').checked = false;
         showError(byId('seasonModsError'), '');
     }
 
@@ -8675,6 +8859,7 @@
         const pluginCount = current.length - modCount;
         byId('seasonModsIntro').textContent = canChange
             ? 'Upload new or updated jars here. They are checked and kept aside, and only installed when the season ends, ' +
+              (modsDialogOpen ? 'or when you apply them below, ' : '') +
               'while the server is stopped. A jar for a mod or plugin the server already has replaces it; replaced and ' +
               'removed jars are kept in .rd-replaced/ on the server.'
             : 'What ending the season installs. Changing it needs the mods.upload permission.';
@@ -8802,6 +8987,7 @@
             body.appendChild(tr);
         }
         renderClientOnlyMods(state, canChange);
+        renderModsApply(state, canChange);
         updateSeasonConfirm();
     }
 
@@ -8952,6 +9138,311 @@
         });
     }
 
+    /* --- Applying the staged mods and plugins mid-season (season/apply.rs)
+
+       The Mods & plugins dialog borrows the staged mods section from the End
+       season dialog and adds Apply and Undo to it. Applying stops the server,
+       snapshots the world, installs what is staged and starts it again; the
+       server checks the password, the permission and the staged version. */
+
+    function placeSeasonMods(inDialog) {
+        const section = byId('seasonModsSection');
+        const slot = byId(inDialog ? 'modsDialogSlot' : 'seasonModsSlot');
+        if (section && slot && section.parentNode !== slot) slot.appendChild(section);
+        modsDialogOpen = !!inDialog;
+        const heading = byId('seasonModsHeading');
+        if (heading) heading.textContent = inDialog ? 'Staged mods & plugins' : 'Next season\'s mods & plugins';
+    }
+
+    function openModsDialog() {
+        if (!modsOverlay || !(canAccess('mods.upload') || canAccess('season.end'))) return;
+        modsFocus = document.activeElement;
+        placeSeasonMods(true);
+        resetSeasonMods();
+        modsOverlay.classList.add('open');
+        if (byId('modsClose')) byId('modsClose').focus();
+        return loadSeasonMods();
+    }
+
+    function closeModsDialog() {
+        if (!modsOverlay) return;
+        modsOverlay.classList.remove('open');
+        placeSeasonMods(false);
+        if (modsFocus && typeof modsFocus.focus === 'function') modsFocus.focus();
+    }
+
+    const jarList = (jars) => (jars || []).map(j => `${j.name || j.file}${j.version ? ' ' + j.version : ''}`).join(', ');
+
+    /* The Apply and Undo parts of the dialog, and the cards in the view. */
+    function renderModsApply(state, canChange) {
+        modsApply = state.apply || null;
+        renderModsCards(modsApply);
+        const box = byId('seasonModsApply');
+        if (!box) return;
+        const apply = modsApply || {};
+        const staged = state.staged || { empty: true };
+        const running = !!(apply.job && apply.job.state === 'running');
+        const shown = modsDialogOpen && canChange;
+        box.hidden = !shown || !!staged.empty;
+
+        const snapshots = byId('seasonModsSnapshots');
+        const kept = apply.snapshots || [];
+        if (snapshots) {
+            snapshots.hidden = !modsDialogOpen || !kept.length;
+            snapshots.textContent = kept.length
+                ? `World snapshots on the server, in ${apply.snapshot_dir} (the newest ${apply.keep_snapshots} are kept): ` +
+                  kept.map(k => `${k.file} (${formatBytes(k.size)})`).join(', ') + '.'
+                : '';
+        }
+
+        const undo = byId('seasonModsUndo');
+        const last = apply.last;
+        if (undo) {
+            undo.hidden = !shown || !last;
+            if (last) {
+                const parts = [`Applied by ${last.by}, ${formatWhen(last.at)}.`];
+                if ((last.installed || []).length) parts.push(`It put in ${jarList(last.installed)}.`);
+                if ((last.moved || []).length) parts.push(`It took out ${jarList(last.moved)}.`);
+                parts.push('Undoing it stops the server, snapshots the world, puts back what it took out (what it put in is kept aside) and starts the server again. The world itself is not rolled back.');
+                byId('seasonModsUndoDetail').textContent = parts.join(' ');
+            }
+            byId('seasonModsUndoButton').disabled = running || seasonModsBusy || !!apply.blocked;
+        }
+        if (box.hidden) return;
+
+        const nextRestart = apply.next_restart
+            ? `The next scheduled restart is ${formatWhen(apply.next_restart)}.`
+            : 'No restart is scheduled: restart from the Console, or choose Now.';
+        byId('seasonModsApplyIntro').textContent =
+            'Install the staged changes on this world now, instead of at the season end. The server is stopped, a private ' +
+            'snapshot of the world is saved first, and the server starts again; if it doesn\'t come up, the apply can be ' +
+            'undone. Players then download any new mods they need from the mod page.';
+
+        const warnings = apply.warnings || [];
+        const list = byId('seasonModsApplyWarnings');
+        list.textContent = '';
+        for (const warning of warnings) {
+            const li = document.createElement('li');
+            li.textContent = warning;
+            list.appendChild(li);
+        }
+        byId('seasonModsApplyAckLabel').hidden = !warnings.length;
+
+        let blocked = apply.blocked || null;
+        if (!blocked && running) blocked = 'A mod change is running; follow it in the Archives view.';
+        const blockedBox = byId('seasonModsApplyBlocked');
+        const queued = apply.pending;
+        blockedBox.hidden = !blocked && !queued;
+        blockedBox.textContent = blocked
+            || (queued ? `Already queued for the next restart by ${queued.queued_by}, ${formatWhen(queued.queued_at)}. Apply now instead, or cancel it in the Archives view.` : '');
+        byId('seasonModsApplyForm').hidden = !!blocked;
+        if (queued) {
+            byId('seasonModsApplyNow').checked = true;
+            byId('seasonModsApplyRestart').checked = false;
+        }
+        byId('seasonModsApplyRestart').disabled = !!queued;
+        const now = byId('seasonModsApplyNow').checked;
+        const serverRunning = apply.server_state === 'running';
+        byId('seasonModsApplyWhenHint').textContent = now
+            ? (serverRunning ? 'Players are warned and disconnected while it runs, usually a few minutes.'
+                             : 'The server is stopped, so it is left stopped; it runs these from its next start.')
+            : `Players keep playing. ${nextRestart} A Stop applies them too and leaves the server down.`;
+        const button = byId('seasonModsApplyButton');
+        button.textContent = now ? (serverRunning ? 'Apply and restart now' : 'Apply now') : 'Apply at the next restart';
+        button.classList.toggle('danger', now);
+        updateModsApplyButton();
+    }
+
+    function updateModsApplyButton() {
+        const button = byId('seasonModsApplyButton');
+        if (!button) return;
+        const warned = modsApply && (modsApply.warnings || []).length;
+        button.disabled = seasonModsBusy
+            || !byId('seasonModsApplyPassword').value
+            || (warned && !byId('seasonModsApplyAck').checked);
+    }
+
+    async function applyStagedMods() {
+        if (seasonModsBusy || !canAccess('mods.upload') || !seasonModsState || !seasonModsState.staged) return;
+        const now = byId('seasonModsApplyNow').checked;
+        const password = byId('seasonModsApplyPassword');
+        seasonModsBusy = true;
+        updateModsApplyButton();
+        showError(byId('seasonModsError'), '');
+        try {
+            const result = await seasonWrite(`${MODS_API}/apply`, 'POST', {
+                when: now ? 'now' : 'restart',
+                version: seasonModsState.staged.version,
+                password: password.value
+            });
+            password.value = '';
+            seasonModsBusy = false;
+            if (now) {
+                closeModsDialog();
+                renderModsJob(result.job);
+                scheduleModsPoll(result.job);
+                return;
+            }
+            renderSeasonMods(result);
+            byId('seasonModsApplyStatus').textContent = 'Queued: the next restart applies them.';
+        } catch (err) {
+            seasonModsBusy = false;
+            password.value = '';
+            showError(byId('seasonModsError'), err.message || 'Could not apply them');
+            await loadSeasonMods();
+        }
+        updateModsApplyButton();
+    }
+
+    async function undoModsApply() {
+        if (seasonModsBusy || !canAccess('mods.upload')) return;
+        const password = byId('seasonModsUndoPassword');
+        const ok = await ask({
+            title: 'Undo the last apply?',
+            body: 'The server is stopped while the previous mods and plugins are put back, then started again.\n\n' +
+                  'A snapshot of the world is saved first.',
+            confirmLabel: 'Undo it',
+            danger: true
+        });
+        if (!ok) return;
+        seasonModsBusy = true;
+        byId('seasonModsUndoButton').disabled = true;
+        showError(byId('seasonModsError'), '');
+        try {
+            const result = await seasonWrite(`${MODS_API}/apply/undo`, 'POST', { password: password.value });
+            password.value = '';
+            seasonModsBusy = false;
+            closeModsDialog();
+            renderModsJob(result.job);
+            scheduleModsPoll(result.job);
+        } catch (err) {
+            seasonModsBusy = false;
+            password.value = '';
+            showError(byId('seasonModsError'), err.message || 'Could not undo it');
+            await loadSeasonMods();
+        }
+    }
+
+    async function cancelModsApply() {
+        const ok = await ask({
+            title: 'Don\'t apply at the next restart?',
+            body: 'The staged mods and plugins stay staged; the season end installs them, or apply them again later.',
+            confirmLabel: 'Don\'t apply'
+        });
+        if (!ok) return;
+        showError(byId('modsQueuedError'), '');
+        try {
+            const state = await seasonFetch(`${MODS_API}/apply/pending`, { method: 'DELETE', headers: { 'X-RD-Panel': '1' } });
+            renderModsCards(state.apply || null);
+        } catch (err) {
+            showError(byId('modsQueuedError'), err.message || 'Could not cancel it');
+        }
+    }
+
+    /* The cards in the Archives view: the queued apply, and the job. */
+    function renderModsCards(apply) {
+        const queuedBox = byId('modsQueued');
+        if (queuedBox) {
+            const queued = apply && apply.pending;
+            const damaged = apply && apply.pending_error;
+            queuedBox.hidden = !queued && !damaged;
+            if (queued || damaged) {
+                const restart = apply.next_restart
+                    ? `The next scheduled restart is ${formatWhen(apply.next_restart)}.`
+                    : 'No restart is scheduled: restart from the Console when it suits.';
+                byId('modsQueuedDetail').textContent = queued
+                    ? `Queued by ${queued.queued_by}, ${formatWhen(queued.queued_at)}. ${restart} ` +
+                      'The world is snapshotted first; a Stop applies them too and leaves the server down.'
+                    : damaged;
+                byId('modsQueuedCancel').hidden = !canAccess('mods.upload');
+            }
+        }
+        if (apply && apply.job) renderModsJob(apply.job);
+        scheduleModsPoll(apply && apply.job, apply && apply.pending);
+    }
+
+    function renderModsJob(job) {
+        const box = byId('modsJob');
+        if (!box || !job) return;
+        box.hidden = false;
+        box.classList.toggle('done', job.state === 'done');
+        box.classList.toggle('failed', job.state === 'failed');
+        const undoing = job.kind === 'mods-undo';
+        const doing = undoing ? 'Undoing the last mod apply' : 'Applying the staged mods and plugins';
+        byId('modsJobTitle').textContent =
+            job.state === 'running' ? `${doing}: ${job.stage_label}…`
+            : job.state === 'done' ? (undoing ? 'The last mod apply was undone' : 'The staged mods and plugins were applied')
+            : `${doing} failed`;
+        const percent = Math.max(0, Math.min(100, Math.round(job.percent || 0)));
+        byId('modsJobPercent').textContent = `${percent}%`;
+        byId('modsJobFill').style.width = `${percent}%`;
+        byId('modsJobBar').setAttribute('aria-valuenow', String(percent));
+
+        const detail = [];
+        if (job.state === 'running' && job.stage === 'zip' && job.bytes_total) {
+            detail.push(`${formatBytes(job.bytes_done)} of ${formatBytes(job.bytes_total)}`);
+        }
+        if (job.state === 'running' && job.current_file) detail.push(job.current_file);
+        if (job.state !== 'running') detail.push(`Started by ${job.started_by}, ${formatWhen(job.started_at)}`);
+        byId('modsJobDetail').textContent = detail.join(' · ');
+
+        const stages = byId('modsJobStages');
+        stages.textContent = '';
+        (job.stages || []).forEach((label, i) => {
+            const li = document.createElement('li');
+            const icon = document.createElement('i');
+            icon.setAttribute('aria-hidden', 'true');
+            let state = 'pending';
+            if (job.state === 'done' || i < job.stage_index) state = 'done';
+            else if (i === job.stage_index) state = job.state === 'failed' ? 'failed' : 'current';
+            li.className = state;
+            icon.className = 'fas ' + { done: 'fa-check', current: 'fa-spinner fa-spin', failed: 'fa-xmark', pending: 'fa-circle-dot' }[state];
+            li.appendChild(icon);
+            li.appendChild(document.createTextNode(label));
+            stages.appendChild(li);
+        });
+
+        const notes = byId('modsJobNotes');
+        notes.textContent = '';
+        for (const message of job.notes || []) {
+            const li = document.createElement('li');
+            li.textContent = message;
+            notes.appendChild(li);
+        }
+        const warning = byId('modsJobWarning');
+        warning.textContent = job.warning || '';
+        warning.hidden = !job.warning;
+        byId('modsJobResult').textContent = job.state === 'failed' ? (job.error || 'Something went wrong.') : '';
+        // Undo is offered where it is needed: the apply finished, but the
+        // server hasn't answered, or it couldn't be started.
+        const offerUndo = !undoing && canAccess('mods.upload') && job.state !== 'running'
+            && (!!job.warning || job.state === 'failed') && !!(modsApply && modsApply.last);
+        byId('modsJobButtons').hidden = !offerUndo;
+
+        if (modsJobState === 'running' && job.state !== 'running' && modsDialogOpen) loadSeasonMods();
+        modsJobState = job.state;
+    }
+
+    function scheduleModsPoll(job, queued) {
+        clearTimeout(modsJobTimer);
+        modsJobTimer = null;
+        if (job && job.state === 'running') modsJobTimer = setTimeout(refreshModsApply, 1000);
+        // Slowly while an apply is queued, so the page notices the restart.
+        else if (queued) modsJobTimer = setTimeout(refreshModsApply, 30000);
+    }
+
+    async function refreshModsApply() {
+        if (!(canAccess('mods.upload') || canAccess('season.end'))) return;
+        try {
+            const apply = await seasonFetch(`${MODS_API}/apply`);
+            modsApply = apply;
+            renderModsCards(apply);
+        } catch (_) {
+            // A blip in polling should not end it while a job may be running.
+            if (modsJobState === 'running' || (modsApply && modsApply.pending)) modsJobTimer = setTimeout(refreshModsApply, 3000);
+        }
+    }
+
     /* Called each time the Archives view is shown. */
     function archivesInit() {
         applyArchivesPermissions();
@@ -8997,6 +9488,24 @@
             if (modsUpload) modsUpload.addEventListener('click', uploadSeasonMods);
             const clientUpload = byId('seasonClientModsUploadButton');
             if (clientUpload) clientUpload.addEventListener('click', uploadClientOnlyMods);
+            if (modsOpenButton) modsOpenButton.addEventListener('click', openModsDialog);
+            const wire = (id, event, handler) => { const el = byId(id); if (el) el.addEventListener(event, handler); };
+            wire('modsClose', 'click', closeModsDialog);
+            wire('modsQueuedOpen', 'click', openModsDialog);
+            wire('modsQueuedCancel', 'click', cancelModsApply);
+            wire('modsJobUndo', 'click', openModsDialog);
+            wire('seasonModsApplyButton', 'click', applyStagedMods);
+            wire('seasonModsUndoButton', 'click', undoModsApply);
+            wire('seasonModsApplyPassword', 'input', updateModsApplyButton);
+            wire('seasonModsApplyAck', 'change', updateModsApplyButton);
+            for (const id of ['seasonModsApplyNow', 'seasonModsApplyRestart']) {
+                wire(id, 'change', () => { if (seasonModsState) renderModsApply(seasonModsState, !!seasonModsState.can_change && canAccess('mods.upload')); });
+            }
+            if (modsOverlay) {
+                modsOverlay.addEventListener('keydown', e => {
+                    if (e.key === 'Escape') closeModsDialog();
+                });
+            }
             if (seasonEndOverlay) {
                 seasonEndOverlay.addEventListener('keydown', e => {
                     if (e.key === 'Escape') closeSeasonEnd();
@@ -9005,6 +9514,7 @@
         }
         loadArchives();
         refreshSeasonJob();
+        refreshModsApply();
     }
 
     /* --------------------------------------------------------- Roles & Permissions */

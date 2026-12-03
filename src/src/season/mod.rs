@@ -2,6 +2,7 @@
 //! starting the next on a fresh world) and the archive records the website
 //! serves for every season.
 
+pub mod apply;
 pub mod archive;
 pub mod client_mods;
 pub mod client_only;

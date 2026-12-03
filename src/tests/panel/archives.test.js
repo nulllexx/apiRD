@@ -96,8 +96,41 @@ function buildPage() {
     const clientUpload = el('div', 'seasonClientModsUpload', clientBox, { hidden: true });
     for (const id of ['seasonClientModsFile', 'seasonClientModsPassword']) el('input', id, clientUpload);
     el('button', 'seasonClientModsUploadButton', clientUpload);
+    // Applying mid-season: in the section, shown only in the Mods & plugins dialog.
+    const apply = el('div', 'seasonModsApply', staging, { hidden: true });
+    for (const id of ['seasonModsApplyIntro', 'seasonModsApplyBlocked', 'seasonModsApplyWhenHint', 'seasonModsApplyStatus']) el('p', id, apply);
+    el('ul', 'seasonModsApplyWarnings', apply);
+    const applyForm = el('div', 'seasonModsApplyForm', apply);
+    for (const id of ['seasonModsApplyRestart', 'seasonModsApplyNow', 'seasonModsApplyAck', 'seasonModsApplyPassword']) el('input', id, applyForm);
+    el('label', 'seasonModsApplyAckLabel', applyForm, { hidden: true });
+    el('button', 'seasonModsApplyButton', applyForm);
+    const undo = el('div', 'seasonModsUndo', staging, { hidden: true });
+    el('p', 'seasonModsUndoDetail', undo);
+    el('input', 'seasonModsUndoPassword', undo);
+    el('button', 'seasonModsUndoButton', undo);
+    el('p', 'seasonModsSnapshots', staging, { hidden: true });
+    el('h4', 'seasonModsHeading', staging);
+    // The End season dialog's place for the section, and the Mods & plugins dialog.
+    const slot = el('div', 'seasonModsSlot', body);
+    slot.appendChild(staging);
     el('button', 'seasonEndCancel', overlay);
     el('button', 'seasonEndConfirm', overlay);
+    el('button', 'modsOpen', doc.body, { hidden: true });
+    const modsOverlay = el('div', 'modsOverlay');
+    el('div', 'modsDialogSlot', modsOverlay);
+    el('button', 'modsClose', modsOverlay);
+
+    // The cards in the view.
+    const queued = el('section', 'modsQueued', doc.body, { hidden: true });
+    for (const id of ['modsQueuedDetail', 'modsQueuedError']) el('p', id, queued);
+    for (const id of ['modsQueuedOpen', 'modsQueuedCancel']) el('button', id, queued);
+    const modsJob = el('section', 'modsJob', doc.body, { hidden: true });
+    for (const id of ['modsJobTitle', 'modsJobPercent', 'modsJobDetail', 'modsJobResult']) el('span', id, modsJob);
+    el('div', 'modsJobFill', el('div', 'modsJobBar', modsJob));
+    el('ol', 'modsJobStages', modsJob);
+    el('ul', 'modsJobNotes', modsJob);
+    el('p', 'modsJobWarning', modsJob, { hidden: true });
+    el('button', 'modsJobUndo', el('div', 'modsJobButtons', modsJob, { hidden: true }));
     return doc;
 }
 
@@ -694,4 +727,166 @@ test('without mods.upload, or while a season end is queued, the staged mods can 
             assert.match(doc.getElementById('seasonModsFrozen').textContent, /queued/);
         }
     }
+});
+
+/* --- Applying the staged mods and plugins mid-season */
+
+const applyPart = (over = {}) => Object.assign({
+    warnings: ['<b>Mekanism</b> is removed: its blocks, items and creatures disappear'],
+    blocked: null, pending: null, pending_error: null, job: null, last: null, last_error: null,
+    snapshots: [], snapshot_dir: '/data/world-snapshots', keep_snapshots: 3, next_restart: null, server_state: 'running',
+}, over);
+
+const modsJob = (over = {}) => Object.assign({
+    kind: 'mods', season: 9, state: 'running', stage: 'zip', stage_label: 'Taking a snapshot of the world', stage_index: 2,
+    stages: ['Check', 'Stop', 'Snapshot', 'Install', 'Start', 'Wait'], percent: 40, bytes_done: 4, bytes_total: 10,
+    notes: ['<i>note</i>'], warning: null, error: null, started_by: 'bako', started_at: 'x',
+}, over);
+
+test('the Mods & plugins dialog borrows the staged mods section, and End season gets it back without Apply', async () => {
+    const { doc, run } = modsSetup({ apply: applyPart() });
+    run('archivesInit()');
+    assert.equal(doc.getElementById('modsOpen').hidden, false);
+    await run('openModsDialog()');
+    const section = doc.getElementById('seasonModsSection');
+    assert.equal(section.parentNode.id, 'modsDialogSlot');
+    assert.equal(doc.getElementById('modsOverlay').classList.contains('open'), true);
+    assert.equal(doc.getElementById('seasonModsApply').hidden, false);
+    assert.equal(doc.getElementById('seasonModsHeading').textContent, 'Staged mods & plugins');
+    assert.match(doc.getElementById('seasonModsIntro').textContent, /or when you apply them below/);
+    const warnings = doc.getElementById('seasonModsApplyWarnings');
+    assert.equal(warnings.querySelectorAll('b').length, 0, 'warnings are text');
+    assert.match(warnings.textContent, /<b>Mekanism<\/b> is removed/);
+
+    run('closeModsDialog()');
+    assert.equal(section.parentNode.id, 'seasonModsSlot');
+    await run('openSeasonEnd()');
+    await tick();
+    assert.equal(section.parentNode.id, 'seasonModsSlot');
+    assert.equal(doc.getElementById('seasonModsApply').hidden, true, 'ending the season installs them anyway');
+    assert.equal(doc.getElementById('seasonModsUndo').hidden, true);
+});
+
+test('applying needs the password, and the acknowledgement when something is removed, and sends the version shown', async () => {
+    const { doc, sent, run } = modsSetup({ apply: applyPart() }, {
+        respond: (url, init) => url === '/api/admin/mods/apply' && init.method === 'POST'
+            ? json(modsOverview({ frozen: 'Queued', apply: applyPart({ pending: { version: 'v2', queued_by: 'bako', queued_at: 't' } }) }))
+            : json({ job: null }),
+    });
+    await run('openModsDialog()');
+    const button = doc.getElementById('seasonModsApplyButton');
+    assert.equal(button.textContent, 'Apply at the next restart');
+    assert.equal(doc.getElementById('seasonModsApplyAckLabel').hidden, false);
+    assert.equal(button.disabled, true, 'no password yet');
+    doc.getElementById('seasonModsApplyPassword').value = 'correct horse';
+    run('updateModsApplyButton()');
+    assert.equal(button.disabled, true, 'not acknowledged');
+    doc.getElementById('seasonModsApplyAck').checked = true;
+    run('updateModsApplyButton()');
+    assert.equal(button.disabled, false);
+
+    await run('applyStagedMods()');
+    const post = sent.find(s => s.url === '/api/admin/mods/apply' && s.init.method === 'POST');
+    assert.deepEqual(JSON.parse(post.init.body), { when: 'restart', version: 'v2', password: 'correct horse' });
+    assert.equal(post.init.headers['X-RD-Panel'], '1');
+    assert.equal(doc.getElementById('seasonModsApplyPassword').value, '', 'the password is not kept');
+    assert.equal(doc.getElementById('modsQueued').hidden, false, 'the queued card shows');
+    assert.match(doc.getElementById('modsQueuedDetail').textContent, /Queued by bako/);
+    assert.equal(doc.getElementById('seasonModsApplyRestart').disabled, true, 'only "now" is left once queued');
+    assert.equal(doc.getElementById('seasonModsApplyNow').checked, true);
+});
+
+test('applying now closes the dialog and follows the job in the view', async () => {
+    const { doc, sent, run } = modsSetup({ apply: applyPart({ warnings: [], server_state: 'running' }) }, {
+        respond: (url, init) => url === '/api/admin/mods/apply' && init.method === 'POST'
+            ? json({ job: modsJob() }, 202)
+            : json({ job: null }),
+    });
+    await run('openModsDialog()');
+    doc.getElementById('seasonModsApplyNow').checked = true;
+    doc.getElementById('seasonModsApplyRestart').checked = false;
+    run('renderModsApply(seasonModsState, true)');
+    assert.equal(doc.getElementById('seasonModsApplyButton').textContent, 'Apply and restart now');
+    assert.equal(doc.getElementById('seasonModsApplyAckLabel').hidden, true, 'nothing to acknowledge');
+    doc.getElementById('seasonModsApplyPassword').value = 'pw';
+    await run('applyStagedMods()');
+    assert.equal(JSON.parse(sent.find(s => s.init.method === 'POST').init.body).when, 'now');
+    assert.equal(doc.getElementById('modsOverlay').classList.contains('open'), false);
+    assert.equal(doc.getElementById('seasonModsSection').parentNode.id, 'seasonModsSlot');
+    assert.equal(doc.getElementById('modsJob').hidden, false);
+    assert.match(doc.getElementById('modsJobTitle').textContent, /Applying the staged mods and plugins: Taking a snapshot/);
+    assert.equal(doc.getElementById('modsJobNotes').querySelectorAll('i').length, 0, 'notes are text');
+});
+
+test('a blocked apply says why and offers no form', async () => {
+    const { doc, run } = modsSetup({ apply: applyPart({ blocked: 'A season end is queued for the next restart' }) });
+    await run('openModsDialog()');
+    assert.equal(doc.getElementById('seasonModsApplyBlocked').hidden, false);
+    assert.match(doc.getElementById('seasonModsApplyBlocked').textContent, /season end is queued/);
+    assert.equal(doc.getElementById('seasonModsApplyForm').hidden, true);
+});
+
+test('without mods.upload the dialog shows the staged changes but not Apply or Undo', async () => {
+    const last = { by: 'bako', at: 't', installed: [{ name: 'Create', version: '6.0.7', file: 'c.jar' }], moved: [] };
+    const { doc, run } = modsSetup({ can_change: false, apply: applyPart({ last }) }, { permissions: ['season.end'] });
+    run('archivesInit()');
+    assert.equal(doc.getElementById('modsOpen').hidden, false, 'season.end can look');
+    await run('openModsDialog()');
+    assert.equal(doc.getElementById('seasonModsApply').hidden, true);
+    assert.equal(doc.getElementById('seasonModsUndo').hidden, true);
+});
+
+test('the last apply can be undone with the password, after a confirmation', async () => {
+    const last = { by: 'bako', at: 't', installed: [{ name: '<b>Create</b>', version: '6.0.7', file: 'c.jar' }],
+                   moved: [{ name: 'Create', version: '6.0.6', file: 'c6.jar' }] };
+    const { doc, sent, run, ctx } = modsSetup({ staged: { version: 'v3', empty: true, uploads: [], removals: [], notes: [] }, apply: applyPart({ last, warnings: [] }) }, {
+        respond: (url) => url === '/api/admin/mods/apply/undo'
+            ? json({ job: modsJob({ kind: 'mods-undo', stage_label: 'Putting the previous mods and plugins back' }) }, 202)
+            : json({ job: null }),
+    });
+    await run('openModsDialog()');
+    assert.equal(doc.getElementById('seasonModsApply').hidden, true, 'nothing staged to apply');
+    assert.equal(doc.getElementById('seasonModsUndo').hidden, false);
+    assert.match(doc.getElementById('seasonModsUndoDetail').textContent, /put in <b>Create<\/b> 6\.0\.7\. It took out Create 6\.0\.6\./);
+
+    ctx.answer = false;
+    await run('undoModsApply()');
+    assert.equal(sent.filter(s => s.url === '/api/admin/mods/apply/undo').length, 0, 'not without the confirmation');
+    ctx.answer = true;
+    doc.getElementById('seasonModsUndoPassword').value = 'correct horse';
+    await run('undoModsApply()');
+    const post = sent.find(s => s.url === '/api/admin/mods/apply/undo');
+    assert.deepEqual(JSON.parse(post.init.body), { password: 'correct horse' });
+    assert.equal(doc.getElementById('seasonModsUndoPassword').value, '');
+    assert.match(doc.getElementById('modsJobTitle').textContent, /Undoing the last mod apply/);
+});
+
+test('an apply the server never answered after offers the undo; a queued one can be called off', async () => {
+    const last = { by: 'bako', at: 't', installed: [], moved: [] };
+    const { doc, sent, run } = modsSetup({}, {
+        respond: (url, init) => {
+            if (url === '/api/admin/mods/apply' && !init.method) {
+                return json(applyPart({
+                    last, pending: { version: 'v2', queued_by: 'bako', queued_at: 't' },
+                    job: modsJob({ state: 'done', percent: 100, warning: 'The server was started, but it hasn\'t answered in 15 minutes.' }),
+                }));
+            }
+            if (url === '/api/admin/mods/apply/pending') return json(modsOverview({ apply: applyPart() }));
+            return json({ job: null });
+        },
+    });
+    run('archivesInit()');
+    await tick();
+    assert.equal(doc.getElementById('modsJob').hidden, false);
+    assert.equal(doc.getElementById('modsJobTitle').textContent, 'The staged mods and plugins were applied');
+    assert.equal(doc.getElementById('modsJobWarning').hidden, false);
+    assert.match(doc.getElementById('modsJobWarning').textContent, /hasn't answered/);
+    assert.equal(doc.getElementById('modsJobButtons').hidden, false, 'Undo is offered');
+    assert.equal(doc.getElementById('modsQueued').hidden, false);
+
+    await run('cancelModsApply()');
+    const del = sent.find(s => s.url === '/api/admin/mods/apply/pending');
+    assert.equal(del.init.method, 'DELETE');
+    assert.equal(del.init.headers['X-RD-Panel'], '1');
+    assert.equal(doc.getElementById('modsQueued').hidden, true);
 });

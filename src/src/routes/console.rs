@@ -275,10 +275,10 @@ pub(crate) async fn queue_power_action(
             "The world is being archived (autosave is paused meanwhile); try again once that has finished".to_string(),
         ));
     }
-    if crate::season::end::is_running() {
-        return Err(AppError::Conflict(
-            "A season is being ended; the server is started again when that finishes".to_string(),
-        ));
+    if let Some(why) = crate::season::end::busy_reason() {
+        return Err(AppError::Conflict(format!(
+            "{why}; the server is started again when that finishes, if it was running"
+        )));
     }
     // Updating the software stops the server, swaps its jar and starts it.
     if crate::console::software::is_running() {
@@ -293,6 +293,10 @@ pub(crate) async fn queue_power_action(
     }
     // A software update queued for the next restart: likewise.
     if let Some(started) = crate::routes::software::install_queued(state, username, action).await? {
+        return Ok(started);
+    }
+    // Staged mods and plugins queued to be applied at the next restart.
+    if let Some(started) = crate::routes::mods::apply_queued(state, username, action).await? {
         return Ok(started);
     }
 
@@ -476,6 +480,9 @@ async fn power_result(
         // This action is installing that Arclight version; follow it on the
         // Console's Software line.
         "softwareUpdate": tracked.software_update,
+        // This action is applying the staged mods and plugins; follow it in
+        // the Archives view.
+        "modsApply": tracked.mods_apply,
     })))
 }
 

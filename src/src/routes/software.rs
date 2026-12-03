@@ -253,8 +253,8 @@ async fn install(
                 ready.info.loader_version.as_deref().unwrap_or("?")
             )));
         }
-        if crate::season::end::is_running() {
-            return Err(AppError::Conflict("A season is being ended; update once that has finished".to_string()));
+        if let Some(why) = crate::season::end::busy_reason() {
+            return Err(AppError::Conflict(format!("{why}; update once that has finished")));
         }
         if software::is_running() {
             return Err(AppError::Conflict("The server software is already being updated".to_string()));

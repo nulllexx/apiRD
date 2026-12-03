@@ -20,6 +20,11 @@ use crate::season::next_mods;
 use crate::season::pending;
 use crate::AppState;
 
+/// The season job slot is taken: said in the words of the job in it.
+fn busy() -> AppError {
+    AppError::Conflict(end::busy_reason().unwrap_or("A season job is running").to_string())
+}
+
 fn store(state: &AppState) -> ArchiveStore {
     ArchiveStore::new(&state.config.archives_dir, &state.config.seasons_path)
 }
@@ -157,6 +162,13 @@ async fn end_season(
             "The server software is being updated; end the season once that has finished".to_string(),
         ));
     }
+    if crate::season::apply::pending_exists(&state.config) {
+        return Err(AppError::Conflict(
+            "Applying the staged mods and plugins is queued for the next restart. Cancel that first (Mods & \
+             plugins): ending the season installs them anyway."
+                .to_string(),
+        ));
+    }
     let pending_path = state.config.season_pending_path.clone();
 
     // Held until the end is queued or its job has claimed the slot: from then
@@ -185,7 +197,7 @@ async fn end_season(
             return Err(AppError::Conflict(format!("Season {}'s end is already queued for the next restart", plan.season)));
         }
         if end::is_running() {
-            return Err(AppError::Conflict("A season is being ended".to_string()));
+            return Err(busy());
         }
         let record = audit_or_refuse(
             &state,
@@ -225,8 +237,7 @@ async fn end_season(
             "This season's end is already queued for the next restart. Cancel it, or restart now.".to_string(),
         ));
     }
-    let job = end::begin(request.season, &admin.username, false)
-        .ok_or_else(|| AppError::Conflict("A season is already being ended".to_string()))?;
+    let job = end::begin(request.season, &admin.username, false).ok_or_else(busy)?;
     let record = match audit_or_refuse(
         &state,
         &admin,
@@ -276,8 +287,7 @@ pub(crate) async fn end_queued_season(
     let leave_stopped = action == PowerAction::Stop;
     let rearchive = queued.archived.is_some();
     let request = queued.request.clone();
-    let job = end::begin(request.season, &queued.queued_by, leave_stopped)
-        .ok_or_else(|| AppError::Conflict("A season is already being ended".to_string()))?;
+    let job = end::begin(request.season, &queued.queued_by, leave_stopped).ok_or_else(busy)?;
 
     // Off the queue before anything runs, so a failure is reported once in
     // the Archives view rather than tried again at every restart.
@@ -328,7 +338,8 @@ async fn end_status(
         .ok()
         .and_then(|s| s.next_after(chrono::Utc::now()));
     Ok(HttpResponse::Ok().json(serde_json::json!({
-        "job": end::current(),
+        // Applying mods shares the job slot; it is followed in Mods & plugins.
+        "job": end::current().filter(|p| !p.kind.starts_with("mods")),
         "pending": queued,
         "pending_error": queued_error,
         "next_restart": next_restart,
