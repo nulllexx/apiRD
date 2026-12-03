@@ -16,6 +16,7 @@ use crate::middleware::permission::Require;
 use crate::routes::console::{audit_or_refuse, queue_power_action, require_panel_request};
 use crate::season::archive::{ArchiveInput, ArchiveStore};
 use crate::season::end;
+use crate::season::next_mods;
 use crate::season::pending;
 use crate::AppState;
 
@@ -105,6 +106,14 @@ async fn end_season(
     // Everything that can be checked before anything long starts.
     let next = request.validate().map_err(AppError::BadRequest)?;
     let pending_path = state.config.season_pending_path.clone();
+
+    // Held until the end is queued or its job has claimed the slot: from then
+    // on the staged mods are frozen, so the ones checked here are the ones
+    // installed.
+    let _staging = next_mods::LOCK.lock().await;
+    let cfg = state.config.clone();
+    let staged = blocking(move || next_mods::Staging::new(&cfg).summary(&cfg).map_err(|e| e.to_string())).await?;
+    end::check_mods_version(&request, staged.as_ref().map_err(String::as_str)).map_err(AppError::Conflict)?;
 
     if request.at_next_restart {
         // Checked now so a problem is found while someone is looking, not at

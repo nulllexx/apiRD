@@ -97,6 +97,10 @@ pub const BUILTIN_READONLY: &[(&str, &str)] = &[
         "plrCount.json",
         "Written by the server for the API; editing it would misreport the player count",
     ),
+    (
+        "plugins/ServerSideUtils/economy.json",
+        "The economy is turned on and off from the Console view, which needs economy.manage",
+    ),
     ("mods", SERVER_CODE),
     ("kubejs", SERVER_CODE),
     ("scripts", SERVER_CODE),
@@ -1087,6 +1091,7 @@ mod tests {
             ("kubejs/server_scripts/a.js", "x"),
             ("world/datapacks/p/pack.mcmeta", "{}"),
             ("plugins/Locked/config.yml", "a: 1"),
+            ("plugins/ServerSideUtils/economy.json", "{\"enabled\": false}"),
             (".hidden/a.yml", "a: 1"),
             ("start.sh", "x"),
         ] {

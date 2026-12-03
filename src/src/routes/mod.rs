@@ -5,6 +5,7 @@ pub mod api_keys;
 pub mod api;
 pub mod console;
 pub mod season;
+pub mod mods;
 pub mod polls;
 pub mod chat_prompt;
 pub mod util;

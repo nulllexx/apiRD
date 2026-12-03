@@ -82,6 +82,13 @@ function buildPage() {
                       'seasonEndNextSeason', 'seasonEndNextTheme', 'seasonEndSeed',
                       'seasonEndWhenRestart', 'seasonEndWhenNow']) el('input', id, body);
     for (const id of ['seasonEndSeedHint', 'seasonEndAckText', 'seasonEndWhenHint']) el('span', id, body);
+    const staging = el('section', 'seasonModsSection', body, { hidden: true });
+    for (const id of ['seasonModsIntro', 'seasonModsFrozen', 'seasonModsStatus', 'seasonModsError', 'seasonModsCurrentLabel']) el('p', id, staging);
+    for (const id of ['seasonModsChanges', 'seasonModsNotes']) el('ul', id, staging);
+    el('tbody', null, el('table', 'seasonModsTable', staging));
+    const upload = el('div', 'seasonModsUpload', staging, { hidden: true });
+    for (const id of ['seasonModsFileMods', 'seasonModsFilePlugins', 'seasonModsPassword']) el('input', id, upload);
+    el('button', 'seasonModsUploadButton', upload);
     el('button', 'seasonEndCancel', overlay);
     el('button', 'seasonEndConfirm', overlay);
     return doc;
@@ -103,6 +110,8 @@ function setup(fetchImpl = () => json({ archives: [] }), { permissions = null } 
         fetch: async (url, init = {}) => { sent.push({ url, init }); return fetchImpl(url, init); },
         asked: [],
         ask: async (opts) => { ctx.asked.push(opts); return ctx.answer !== false; },
+        FormData: class { constructor() { this.entries = []; } append(...args) { this.entries.push(args); } },
+        encodeURIComponent,
     };
     ctx.globalThis = ctx;
     vm.createContext(ctx);
@@ -419,4 +428,152 @@ test('an unreadable queued end can only be removed', async () => {
     assert.equal(doc.getElementById('seasonPending').hidden, false);
     assert.match(doc.getElementById('seasonPendingDetail').textContent, /can't be read.*Restarts go ahead without ending the season/);
     assert.equal(doc.getElementById('seasonPendingRestart').hidden, true);
+});
+
+/* --- The next season's mods and plugins */
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+const modsOverview = (over = {}) => Object.assign({
+    current: [
+        { kind: 'mods', file: 'create-6.0.6.jar', name: '<b>Create</b>', version: '6.0.6', size: 10, removed: false, replaced_by: 'create-6.0.7.jar' },
+        { kind: 'mods', file: 'pricecore-1.0.0.jar', name: 'PriceCore', version: '1.0.0', size: 10, removed: false, replaced_by: null },
+        { kind: 'plugins', file: 'EssentialsX-2.21.jar', name: 'Essentials', version: '2.21', size: 10, removed: true, replaced_by: null },
+    ],
+    sides: [
+        { key: 'create', file: 'create-6.0.6.jar', detected: 'required', side: 'required', overridden: false, reason: 'Players need it to join' },
+        { key: 'pricecore', file: 'pricecore-1.0.0.jar', detected: 'server', side: 'required', overridden: true, reason: 'Set by staff' },
+    ],
+    staged: {
+        version: 'v2', empty: false, leaving: 2, notes: ['plugins/Gone.jar was marked for removal but is no longer on the server'],
+        uploads: [{ kind: 'mods', file: 'create-6.0.7.jar', name: '<img src=x onerror=alert(1)>', version: '6.0.7', size: 2048,
+                    sha256: 'a'.repeat(56) + 'deadbeef', uploaded_by: 'bako', replaces: ['create-6.0.6.jar'] }],
+        removals: [{ kind: 'plugins', file: 'EssentialsX-2.21.jar', by: 'bako', at: 'x' }],
+    },
+    sides_error: null, frozen: null, can_change: true, limits: { max_jar_bytes: 1000, max_staged: 300 },
+}, over);
+
+function modsSetup(over = {}, options = {}) {
+    return setup((url, init) => {
+        if (url.endsWith('/season/current')) return json(plan({ next_mods: { version: 'v1', empty: true, uploads: [], removals: [], notes: [], leaving: 0 } }));
+        if (url === '/api/admin/mods') return json(modsOverview(over));
+        if (url === '/api/admin/season/end') return json({ season: 9, state: 'running', stage_index: 0, stages: ['Check'], percent: 1 });
+        if (options.respond) return options.respond(url, init);
+        return json({ job: null });
+    }, options);
+}
+
+test('the mods section shows what is staged as text, and End season sends the version it showed', async () => {
+    const { doc, sent, run } = modsSetup();
+    await run('openSeasonEnd()');
+    await tick();
+    assert.equal(doc.getElementById('seasonModsSection').hidden, false);
+    const changes = doc.getElementById('seasonModsChanges');
+    assert.equal(changes.querySelectorAll('img').length, 0, 'jar names are text');
+    assert.match(changes.textContent, /Add mod <img src=x onerror=alert\(1\)> 6\.0\.7.*replaces create-6\.0\.6\.jar.*uploaded by bako.*aaaaaaaa…deadbeef/s);
+    assert.match(changes.textContent, /Remove plugin EssentialsX-2\.21\.jar/);
+    assert.match(doc.getElementById('seasonModsNotes').textContent, /no longer on the server/);
+    assert.match(doc.getElementById('seasonModsCurrentLabel').textContent, /2 mods, 1 plugin \(2 leaving next season\)/);
+
+    const rows = doc.getElementById('seasonModsTable').querySelectorAll('tbody tr');
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].querySelectorAll('b').length, 0);
+    assert.match(rows[0].textContent, /Replaced by create-6\.0\.7\.jar/);
+    const selects = doc.getElementById('seasonModsTable').querySelectorAll('select');
+    assert.equal(selects.length, 2, 'plugins have no player choice');
+    assert.equal(selects[0].value, 'auto');
+    assert.equal(selects[1].value, 'required', 'a staff choice shows as itself');
+    assert.match(rows[2].textContent, /Server only/);
+    assert.equal(doc.getElementById('seasonModsUpload').hidden, false);
+
+    doc.getElementById('seasonEndAck').checked = true;
+    doc.getElementById('seasonEndNextTheme').value = 'Glacier';
+    run('updateSeasonConfirm()');
+    await run('confirmSeasonEnd()');
+    const post = sent.find(s => s.url === '/api/admin/season/end');
+    assert.equal(JSON.parse(post.init.body).mods_version, 'v2', 'the staged version on screen, not the plan\'s older one');
+});
+
+test('uploads send the password and one jar each, with the panel header, and stop at a wrong password', async () => {
+    let posts = 0;
+    const { doc, sent, run } = modsSetup({}, {
+        respond: (url, init) => {
+            if (init.method === 'POST' && url.startsWith('/api/admin/mods/staged/')) {
+                posts++;
+                return posts === 1
+                    ? json({ uploaded: {}, overview: modsOverview() })
+                    : json({ error: 'That password is not right.' }, 401);
+            }
+            return json({ job: null });
+        },
+    });
+    await run('openSeasonEnd()');
+    await tick();
+    doc.getElementById('seasonModsFileMods').files = [
+        { name: 'spark.jar', size: 10 }, { name: 'jei.jar', size: 10 }, { name: 'notes.txt', size: 1 }, { name: 'huge.jar', size: 5000 },
+    ];
+    doc.getElementById('seasonModsFilePlugins').files = [{ name: 'Vault.jar', size: 10 }];
+    doc.getElementById('seasonModsPassword').value = 'correct horse';
+    await run('uploadSeasonMods()');
+
+    const uploads = sent.filter(s => s.init.method === 'POST' && s.url.startsWith('/api/admin/mods/staged/'));
+    assert.deepEqual(uploads.map(u => u.url), ['/api/admin/mods/staged/mods', '/api/admin/mods/staged/mods'],
+        'the wrong password stops the rest; the plugin is never sent');
+    assert.equal(uploads[0].init.headers['X-RD-Panel'], '1');
+    assert.deepEqual(uploads[0].init.body.entries.map(e => e[0]), ['password', 'file'], 'the password goes first');
+    assert.equal(uploads[0].init.body.entries[0][1], 'correct horse');
+    assert.equal(uploads[0].init.body.entries[1][2], 'spark.jar');
+    const error = doc.getElementById('seasonModsError').textContent;
+    assert.match(error, /notes\.txt: not a \.jar file/);
+    assert.match(error, /huge\.jar: larger than/);
+    assert.match(error, /jei\.jar: That password is not right\./);
+    assert.match(error, /Vault\.jar: not sent/);
+    assert.match(doc.getElementById('seasonModsStatus').textContent, /Staged 1 jar/);
+    assert.equal(doc.getElementById('seasonModsPassword').value, '', 'the password is not kept in the form');
+});
+
+test('a choice of who needs a mod, a removal, and taking an upload back each send one request', async () => {
+    const { doc, sent, run } = modsSetup({}, { respond: () => json(modsOverview()) });
+    await run('openSeasonEnd()');
+    await tick();
+    const select = doc.getElementById('seasonModsTable').querySelectorAll('select')[1];
+    select.value = 'auto';
+    select.dispatch('change');
+    await tick();
+    const side = sent.find(s => s.url === '/api/admin/mods/sides');
+    assert.deepEqual(JSON.parse(side.init.body), { key: 'pricecore', side: null }, 'auto clears the choice');
+    assert.equal(side.init.headers['X-RD-Panel'], '1');
+
+    const box = doc.getElementById('seasonModsTable').querySelectorAll('input')[0];
+    box.checked = true;
+    box.dispatch('change');
+    await tick();
+    const removal = sent.find(s => s.url === '/api/admin/mods/removals');
+    assert.deepEqual(JSON.parse(removal.init.body), { kind: 'mods', file: 'pricecore-1.0.0.jar', remove: true });
+
+    doc.getElementById('seasonModsChanges').querySelectorAll('button')[0].dispatch('click');
+    await tick();
+    const unstage = sent.find(s => s.init.method === 'DELETE');
+    assert.equal(unstage.url, '/api/admin/mods/staged/mods/create-6.0.7.jar');
+});
+
+test('without mods.upload, or while a season end is queued, the staged mods can only be looked at', async () => {
+    for (const [over, permissions, why] of [
+        [{ can_change: false }, ['season.end'], /needs the mods\.upload permission/],
+        [{ frozen: 'A season end is queued for the next restart' }, null, null],
+    ]) {
+        const { doc, run } = modsSetup(over, { permissions });
+        await run('openSeasonEnd()');
+        await tick();
+        assert.equal(doc.getElementById('seasonModsUpload').hidden, true);
+        assert.equal(doc.getElementById('seasonModsChanges').querySelectorAll('button').length, 0);
+        assert.equal(doc.getElementById('seasonModsTable').querySelectorAll('input').length, 0);
+        if (why) {
+            assert.match(doc.getElementById('seasonModsIntro').textContent, why);
+            assert.equal(doc.getElementById('seasonModsTable').querySelectorAll('select').length, 0);
+        } else {
+            assert.equal(doc.getElementById('seasonModsFrozen').hidden, false);
+            assert.match(doc.getElementById('seasonModsFrozen').textContent, /queued/);
+        }
+    }
 });

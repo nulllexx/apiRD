@@ -12,6 +12,7 @@
 
 pub mod audit;
 pub mod control;
+pub mod economy;
 pub mod files;
 pub mod files_write;
 pub mod inventory;

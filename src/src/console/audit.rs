@@ -59,6 +59,11 @@ pub enum Kind {
     File,
     /// Ending a season, or changing a season's archive record.
     Season,
+    /// Staging the next season's mods and plugins, or saying which mods
+    /// players need.
+    Mods,
+    /// Turning the server economy on or off.
+    Economy,
 }
 
 impl Kind {
@@ -70,6 +75,8 @@ impl Kind {
             Kind::Vitals => "vitals",
             Kind::File => "file",
             Kind::Season => "season",
+            Kind::Mods => "mods",
+            Kind::Economy => "economy",
         }
     }
 }

@@ -17,11 +17,15 @@
 //!    new record is removed again.
 //! 4. The next season's seed and number/theme are written, keeping the old
 //!    contents in memory.
-//! 5. Only the main world, its nether and its end are moved aside (a rename,
-//!    undone if any of them cannot be moved, along with step 4), then deleted.
+//! 5. The next season's staged mods and plugins are installed (see
+//!    [`super::next_mods`]): the jars that go are moved aside, the new ones put
+//!    in. Undone, along with step 4, if any of it fails.
+//! 6. Only the main world, its nether and its end are moved aside (a rename,
+//!    undone if any of them cannot be moved, along with steps 4 and 5), then
+//!    deleted.
 //!    Other worlds -- an event hub, a test world -- are neither zipped nor
 //!    touched.
-//! 6. The server is started, and generates the new world -- unless the job is
+//! 7. The server is started, and generates the new world -- unless the job is
 //!    standing in for a Stop, in which case it is left stopped and the next
 //!    Start brings up the new season.
 //!
@@ -124,6 +128,11 @@ pub struct Plan {
     pub server_state: &'static str,
     /// A season end is already queued for the next restart.
     pub queued: bool,
+    /// The mods and plugins staged for the next season, installed by the job.
+    pub next_mods: Option<super::next_mods::Summary>,
+    /// Why `next_mods` couldn't be read, if it couldn't. Ending the season is
+    /// refused until it can, so nothing staged is silently skipped.
+    pub next_mods_error: Option<String>,
     #[serde(skip)]
     items: Vec<Item>,
 }
@@ -196,6 +205,10 @@ pub fn plan(cfg: &AppConfig) -> Result<Plan, String> {
 
     let bytes: u64 = items.iter().map(|i| i.size).sum();
     let free_bytes = fs2::available_space(&cfg.seasons_path).ok();
+    let (next_mods, next_mods_error) = match super::next_mods::Staging::new(cfg).summary(cfg) {
+        Ok(summary) => (Some(summary), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     let store = ArchiveStore::new(&cfg.archives_dir, &cfg.seasons_path);
     let zip_name = archive::zip_name(info.season);
     Ok(Plan {
@@ -221,6 +234,8 @@ pub fn plan(cfg: &AppConfig) -> Result<Plan, String> {
             .unwrap_or(ServerState::Unknown)
             .as_str(),
         queued,
+        next_mods,
+        next_mods_error,
         zip_name,
         items,
         worlds,
@@ -307,10 +322,32 @@ pub struct EndRequest {
     /// Seed for the new world; empty or absent for a random one.
     #[serde(default)]
     pub seed: Option<String>,
+    /// The version of the staged mods and plugins the dialog showed
+    /// ([`super::next_mods::Summary::version`]). Refused if they have changed
+    /// since, so what is installed is what was reviewed.
+    #[serde(default)]
+    pub mods_version: Option<String>,
     /// Don't touch the server now: end the season at its next restart.
     /// Not part of what is queued.
     #[serde(default, skip_serializing)]
     pub at_next_restart: bool,
+}
+
+/// Refuse unless the staged mods and plugins are the ones the person ending
+/// the season was shown: the version they saw, or nothing staged if they saw
+/// no version. `staged` is the staging summary, or why it can't be read.
+pub fn check_mods_version(
+    request: &EndRequest,
+    staged: Result<&super::next_mods::Summary, &str>,
+) -> Result<(), String> {
+    let staged = staged.map_err(|e| format!("The mods and plugins staged for the next season can't be read ({e})."))?;
+    match request.mods_version.as_deref() {
+        Some(seen) if seen == staged.version => Ok(()),
+        None if staged.empty => Ok(()),
+        _ => Err("The mods and plugins staged for the next season changed since the dialog was opened. \
+                  Reopen it to check them."
+            .to_string()),
+    }
 }
 
 /// The next season's settings, checked.
@@ -355,10 +392,11 @@ impl EndRequest {
 pub const STAGES: &[(&str, &str, f32)] = &[
     ("check", "Checking the season, files and free space", 2.0),
     ("stop", "Saving the world and stopping the server", 6.0),
-    ("zip", "Zipping the world and mods", 72.0),
+    ("zip", "Zipping the world and mods", 70.0),
     ("record", "Writing the archive record", 3.0),
     ("publish", "Publishing the download", 3.0),
     ("configure", "Setting the next season's number, theme and seed", 2.0),
+    ("mods", "Installing the next season's mods and plugins", 2.0),
     ("reset", "Removing the old world", 6.0),
     ("start", "Starting the server on a new world", 6.0),
 ];
@@ -716,6 +754,8 @@ async fn run_steps(
             plan.season
         ));
     }
+    let staged = plan.next_mods.as_ref().ok_or(plan.next_mods_error.as_deref().unwrap_or("unknown error"));
+    check_mods_version(&request, staged).map_err(|e| format!("{e} Nothing was done."))?;
     let initial = control::status(&cfg.control_dir).await;
     if initial == ServerState::Unknown {
         return Err(
@@ -865,6 +905,35 @@ async fn run_steps(
         None => format!("Season {} ({}) starts with a random seed", next.season, next.theme),
     });
 
+    set_stage(job, "mods");
+    let installed = {
+        let (cfg, season) = (cfg.clone(), plan.season);
+        tokio::task::spawn_blocking(move || super::next_mods::Staging::new(&cfg).install(&cfg, season))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+    };
+    let mut installed = match installed {
+        Ok(installed) => installed,
+        Err(e) => {
+            let mut problems = Vec::new();
+            if let Err(u) = saved_properties.restore() {
+                problems.push(format!("server.properties couldn't be restored ({u})"));
+            }
+            if let Err(u) = saved_override.restore() {
+                problems.push(format!("the season override couldn't be restored ({u})"));
+            }
+            return Err(format!(
+                "{archived} {e} The old world is untouched and the season settings were put back{}.",
+                if problems.is_empty() { String::new() } else { format!(", except: {}", problems.join("; ")) }
+            ));
+        }
+    };
+    note(job, match &installed {
+        Some(done) => done.describe(&cfg.minecraft_server_dir),
+        None => "No mod or plugin changes were staged".to_string(),
+    });
+
     set_stage(job, "reset");
     let root = PathBuf::from(&cfg.minecraft_server_dir);
     let staging = format!(".season-{}-old-world-{}", plan.season, uuid::Uuid::new_v4().simple());
@@ -885,8 +954,14 @@ async fn run_steps(
             if let Err(u) = saved_override.restore() {
                 problems.push(format!("the season override couldn't be restored ({u})"));
             }
+            if let Some(done) = installed.as_mut() {
+                if let Err(u) = done.undo() {
+                    problems.push(format!("the mods and plugins couldn't all be put back ({u})"));
+                }
+            }
             return Err(format!(
-                "{archived} {e}. The season settings were put back{}.",
+                "{archived} {e}. The season settings{} were put back{}.",
+                if installed.is_some() { ", mods and plugins" } else { "" },
                 if problems.is_empty() { String::new() } else { format!(", except: {}", problems.join("; ")) }
             ));
         }
@@ -902,6 +977,18 @@ async fn run_steps(
     if let Err(e) = deleted {
         log::error!("season: {e}");
         note(job, e);
+    }
+    // Installed for good now; the staging area starts empty for the season
+    // after.
+    if installed.is_some() {
+        let cfg = cfg.clone();
+        let cleared = tokio::task::spawn_blocking(move || super::next_mods::Staging::new(&cfg).clear())
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        if let Err(e) = cleared {
+            note(job, format!("The staged mods were installed, but the staging folder couldn't be emptied ({e}); clear it before staging more"));
+        }
     }
 
     set_stage(job, "start");
@@ -1065,6 +1152,7 @@ mod tests {
             next_season: next,
             next_theme: theme.to_string(),
             seed: seed.map(str::to_string),
+            mods_version: None,
             at_next_restart: false,
         }
     }
@@ -1090,7 +1178,7 @@ mod tests {
         assert_eq!(locked(&job).stage_label, STAGES[2].1, "the other stages keep their labels");
         let now: Job = Arc::new(Mutex::new(new_progress(9, "test", false)));
         set_stage(&now, "start");
-        assert_eq!(locked(&now).stage_label, STAGES[7].1);
+        assert_eq!(locked(&now).stage_label, STAGES[STAGES.len() - 1].1);
     }
 
     #[test]

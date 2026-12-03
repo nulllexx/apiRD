@@ -499,6 +499,42 @@ async fn put_restart_schedule(
     Ok(HttpResponse::Ok().json(serde_json::json!({ "schedule": schedule, "next": next })))
 }
 
+/// GET /api/admin/console/economy -- whether the shop, selling, /sendmoney
+/// and balances are on.
+async fn get_economy(
+    state: web::Data<AppState>,
+    _admin: Require<perm::ConsoleView>,
+) -> Result<HttpResponse, AppError> {
+    let economy = crate::console::economy::read(&state.config.economy_path).await.map_err(AppError::Internal)?;
+    Ok(HttpResponse::Ok().json(economy))
+}
+
+#[derive(Deserialize)]
+struct EconomyBody {
+    enabled: bool,
+}
+
+/// PUT /api/admin/console/economy `{"enabled": bool}` -- ServerSideUtils
+/// picks it up within two seconds, or at its next start.
+async fn put_economy(
+    req: actix_web::HttpRequest,
+    state: web::Data<AppState>,
+    admin: Require<perm::EconomyManage>,
+    body: web::Json<EconomyBody>,
+) -> Result<HttpResponse, AppError> {
+    require_panel_header(&req, "The economy can only be switched from the admin panel")?;
+    let enabled = body.enabled;
+    let what = if enabled { "turn the economy on" } else { "turn the economy off" };
+    let record = audit_or_refuse(&state, &admin, Kind::Economy, what, None).await?;
+    let written = crate::console::economy::write(&state.config.economy_path, enabled, &admin.username).await;
+    let economy = audit::settle(&state.pool, &state.console.audit, record, written).await.map_err(|e| {
+        log::error!("console: couldn't save the economy setting: {e}");
+        AppError::Internal("The economy setting couldn't be saved".to_string())
+    })?;
+    log::info!("console: {} turned the economy {}", admin.username, if enabled { "on" } else { "off" });
+    Ok(HttpResponse::Ok().json(crate::console::economy::State { economy, problem: None }))
+}
+
 /// Write every player and every loaded chunk to disk, and wait for it.
 ///
 /// `save-all flush` is synchronous: the reply does not arrive until the server
@@ -1502,7 +1538,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/power/result/{job}", web::get().to(power_result))
             .route("/power/{action}", web::post().to(power))
             .route("/restart-schedule", web::get().to(get_restart_schedule))
-            .route("/restart-schedule", web::put().to(put_restart_schedule)),
+            .route("/restart-schedule", web::put().to(put_restart_schedule))
+            .route("/economy", web::get().to(get_economy))
+            .route("/economy", web::put().to(put_economy)),
     );
 }
 
