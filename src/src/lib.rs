@@ -74,6 +74,7 @@ pub fn configure_api(cfg: &mut web::ServiceConfig) {
             .configure(routes::api::configure)
             .configure(routes::console::configure)
             .configure(routes::season::configure)
+            .configure(routes::mods::configure)
             .configure(routes::polls::configure)
             .configure(routes::chat_prompt::configure)
             .configure(routes::roles::configure)

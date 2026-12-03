@@ -1010,6 +1010,32 @@
         #seasonEndMods li { color: var(--text) !important; break-inside: avoid; }
         #seasonEndMods .mod-version { color: var(--text-muted) !important; }
         #seasonEndProblems { margin: 0 0 12px; padding: 0; list-style: none; }
+        /* End season: the next season's mods and plugins. */
+        #seasonModsSection[hidden], #seasonModsSection [hidden] { display: none !important; }
+        #seasonModsChanges, #seasonModsNotes { margin: 0 0 10px; padding-left: 18px; font-size: 0.85rem; }
+        #seasonModsChanges li { margin: 3px 0; color: var(--text) !important; }
+        #seasonModsChanges .mod-meta { color: var(--text-muted) !important; }
+        #seasonModsNotes li { color: var(--warn) !important; }
+        #seasonModsChanges button, #seasonModsTable button { margin: 0 0 0 6px; padding: 2px 8px; font-size: 0.78rem; }
+        #seasonModsCurrentBox { margin: 0 0 12px; font-size: 0.85rem; }
+        #seasonModsCurrentBox summary { cursor: pointer; color: var(--accent) !important; }
+        #seasonModsTableWrap {
+            max-height: 280px;
+            overflow: auto;
+            margin-top: 8px;
+            border: 1px solid var(--line) !important;
+            border-radius: var(--radius-sm);
+        }
+        #seasonModsTable { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+        #seasonModsTable th, #seasonModsTable td { padding: 4px 6px; text-align: left; vertical-align: top; }
+        #seasonModsTable thead th { position: sticky; top: 0; z-index: 1; background: var(--bg-panel) !important; }
+        #seasonModsTable select { margin: 0; padding: 2px 4px; font-size: 0.78rem; width: auto; }
+        #seasonModsTable .mod-version, #seasonModsTable .mod-file { color: var(--text-muted) !important; }
+        #seasonModsTable .mod-file { display: block; font-size: 0.72rem; overflow-wrap: anywhere; }
+        #seasonModsTable .mod-replaced { color: var(--warn) !important; }
+        .mod-hash { font-family: var(--mono, monospace); }
+        #seasonModsUploadButton:disabled { opacity: 0.5; cursor: not-allowed; }
+        #seasonModsError { white-space: pre-line; }
         #seasonEndProblems li {
             background: var(--danger-soft) !important;
             color: var(--danger) !important;
@@ -1319,6 +1345,11 @@
         #restartScheduleForm input[type="text"] { width: auto; margin: 0; padding: 4px 8px; font-size: 0.85rem; }
         #restartScheduleTimes { min-width: 9rem; }
         #restartScheduleZone { min-width: 12rem; }
+        #economyToggle { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -4px 0 12px; font-size: 0.85rem; color: var(--text-muted) !important; }
+        #economyToggle[hidden], #economySwitch[hidden] { display: none !important; }
+        #economyToggle button { padding: 3px 10px; font-size: 0.8rem; }
+        #economyToggle .economy-on { color: var(--ok); font-weight: 600; }
+        #economyToggle .economy-off { color: var(--danger); font-weight: 600; }
 
         #powerControls {
             display: flex;
@@ -2574,6 +2605,18 @@
             </form>
         </div>
 
+        <!-- The server economy: /shop, selling, /sendmoney and the balance on
+             the scoreboard, all on or all off. ServerSideUtils picks a change
+             up within seconds; no restart. -->
+        <div id="economyToggle" hidden>
+            <i class="fas fa-coins" aria-hidden="true"></i>
+            <span>Economy:</span>
+            <span id="economyState"></span>
+            <span id="economySummary"></span>
+            <button type="button" id="economySwitch" hidden></button>
+            <span id="economyError" class="archive-error" role="alert" style="display: none;"></span>
+        </div>
+
         <div id="statsStrip">
             <div class="stat">
                 <span class="stat-label" id="statTpsLabel">TPS (1m / 5m / 15m)</span>
@@ -3201,6 +3244,51 @@
                        spellcheck="false" placeholder="Leave empty for a random seed" aria-describedby="seasonEndSeedHint">
                 <small id="seasonEndSeedHint" class="season-end-hint"></small>
             </div>
+            <!-- The next season's mods and plugins: staged here, installed by the
+                 season end while the server is down. Uploading needs mods.upload. -->
+            <section id="seasonModsSection" hidden aria-labelledby="seasonModsHeading">
+                <h4 class="season-end-heading" id="seasonModsHeading">Next season's mods &amp; plugins</h4>
+                <p id="seasonModsIntro" class="season-end-hint"></p>
+                <p id="seasonModsFrozen" class="season-end-warning" hidden></p>
+                <ul id="seasonModsChanges"></ul>
+                <ul id="seasonModsNotes"></ul>
+                <details id="seasonModsCurrentBox">
+                    <summary id="seasonModsCurrentLabel"></summary>
+                    <small class="season-end-hint">
+                        <strong>Players</strong>: who needs the mod. The website's mod download page lists only
+                        the mods players need; a change here applies to it straight away.
+                    </small>
+                    <div id="seasonModsTableWrap">
+                        <table id="seasonModsTable">
+                            <thead><tr><th>Jar</th><th>Players</th><th>Next season</th></tr></thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </details>
+                <div id="seasonModsUpload" hidden>
+                    <div class="archive-grid">
+                        <div class="form-group">
+                            <label for="seasonModsFileMods">Mod jars</label>
+                            <input type="file" id="seasonModsFileMods" class="form-control" accept=".jar" multiple>
+                        </div>
+                        <div class="form-group">
+                            <label for="seasonModsFilePlugins">Plugin jars</label>
+                            <input type="file" id="seasonModsFilePlugins" class="form-control" accept=".jar" multiple>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="seasonModsPassword">Your password</label>
+                        <input type="password" id="seasonModsPassword" class="form-control" autocomplete="current-password"
+                               aria-describedby="seasonModsPasswordHint">
+                        <small id="seasonModsPasswordHint" class="season-end-hint">
+                            Jars run as code on the server, so uploading asks for your password. It is checked, never kept.
+                        </small>
+                    </div>
+                    <button type="button" id="seasonModsUploadButton">Stage for next season</button>
+                    <p id="seasonModsStatus" class="season-end-hint" aria-live="polite"></p>
+                </div>
+                <p id="seasonModsError" class="archive-error" role="alert" style="display: none;"></p>
+            </section>
             <div class="form-group" role="radiogroup" aria-labelledby="seasonEndWhenLabel">
                 <label id="seasonEndWhenLabel">When</label>
                 <label class="poll-check"><input type="radio" name="seasonEndWhen" id="seasonEndWhenRestart" checked><span>At the next restart &mdash; players keep playing until then</span></label>
@@ -4478,17 +4566,25 @@
         let verb = entry.outcome === 'failed' ? ' tried to run ' :
                    entry.outcome === 'pending' ? ' is running ' : ' ran ';
         let command = entry.command || '';
-        // File and season actions are recorded as "<action> <what>".
-        if (entry.kind === 'file' || entry.kind === 'season') {
+        // File, season and mod actions are recorded as "<action> <what>".
+        if (entry.kind === 'file' || entry.kind === 'season' || entry.kind === 'mods') {
             const space = command.indexOf(' ');
             const action = space === -1 ? command : command.slice(0, space);
             command = space === -1 ? '' : command.slice(space + 1);
             const done = { view: 'viewed', download: 'downloaded', edit: 'edited', upload: 'uploaded',
-                           replace: 'replaced', create: 'created', end: 'ended' }[action] || 'changed';
+                           replace: 'replaced', create: 'created', end: 'ended', unstage: 'unstaged',
+                           drop: 'marked for removal', keep: 'kept', mark: 'marked' }[action] || 'changed';
             const tried = { view: 'view', download: 'download', edit: 'edit', upload: 'upload',
-                            replace: 'replace', create: 'create', end: 'end' }[action] || 'change';
+                            replace: 'replace', create: 'create', end: 'end', unstage: 'unstage',
+                            drop: 'remove', keep: 'keep', mark: 'mark' }[action] || 'change';
             verb = entry.outcome === 'failed' ? ` tried to ${tried} ` :
                    entry.outcome === 'pending' ? ` is changing ` : ` ${done} `;
+        }
+        // "turn the economy on" reads as "turned the economy on".
+        if (entry.kind === 'economy') {
+            command = command.replace(/^turn /, '');
+            verb = entry.outcome === 'failed' ? ' tried to turn ' :
+                   entry.outcome === 'pending' ? ' is turning ' : ' turned ';
         }
         line.appendChild(document.createTextNode(verb));
 
@@ -4678,6 +4774,7 @@
         loadPlayers();
 
         loadRestartSchedule();
+        loadEconomy();
 
         refreshOnline();
         clearInterval(onlineTimer);
@@ -4908,6 +5005,104 @@
         document.getElementById('restartScheduleEdit').addEventListener('click', openRestartScheduleForm);
         document.getElementById('restartScheduleCancel').addEventListener('click', closeRestartScheduleForm);
         form.addEventListener('submit', saveRestartSchedule);
+    }
+
+    /* --------------------------------------------------------- Economy */
+
+    /* One switch for the shop, selling, /sendmoney and balances. Shown to
+       anyone who can watch the console; switched with economy.manage. The
+       API writes ServerSideUtils' economy.json, which the plugin re-reads
+       every two seconds, so there is nothing to restart. */
+    const ECONOMY_API = '/api/admin/console/economy';
+    let economyData = null;
+    let economyBusy = false;
+    let economyWired = false;
+
+    function renderEconomy(data) {
+        const box = document.getElementById('economyToggle');
+        if (!box) return;
+        economyData = data;
+        box.hidden = false;
+        const on = !!(data && data.enabled);
+        const state = document.getElementById('economyState');
+        state.textContent = on ? 'On' : 'Off';
+        state.className = on ? 'economy-on' : 'economy-off';
+        let summary = on
+            ? '— players can use /shop, sell items and /sendmoney.'
+            : '— the shop, selling and /sendmoney are closed, and balances are hidden.';
+        if (data && data.changed_by) {
+            summary += ` Switched by ${data.changed_by}${data.changed_at ? ' ' + formatWhen(data.changed_at) : ''}.`;
+        }
+        document.getElementById('economySummary').textContent = summary;
+        showEconomyError(data && data.problem ? data.problem : '');
+        const button = document.getElementById('economySwitch');
+        button.hidden = !canAccess('economy.manage');
+        button.textContent = on ? 'Turn off' : 'Turn on';
+        button.disabled = economyBusy;
+    }
+
+    function showEconomyError(message) {
+        const el = document.getElementById('economyError');
+        if (!el) return;
+        el.textContent = message || '';
+        el.style.display = message ? '' : 'none';
+    }
+
+    async function loadEconomy() {
+        wireEconomy();
+        try {
+            const res = await fetch(ECONOMY_API, { credentials: 'include' });
+            if (!res.ok) return;
+            renderEconomy(await res.json());
+        } catch (_) { /* the line simply stays as it was */ }
+    }
+
+    async function switchEconomy() {
+        if (economyBusy || !economyData) return;
+        const enable = !economyData.enabled;
+        const ok = await askConfirm(enable ? {
+            title: 'Turn the economy on?',
+            body: 'Players can buy and sell in /shop, use /sellall, /sellhand and /sellgui, send money with /sendmoney, and see their balance. It takes effect in-game within a few seconds.',
+            confirmLabel: 'Turn on'
+        } : {
+            title: 'Turn the economy off?',
+            body: 'The shop and selling close at once (open shop windows are closed and sell boxes hand their items back), /sendmoney is refused and balances are hidden. Balances themselves are kept.',
+            confirmLabel: 'Turn off',
+            danger: true
+        });
+        if (!ok) return;
+        economyBusy = true;
+        renderEconomy(economyData);
+        showEconomyError('');
+        try {
+            const res = await fetch(ECONOMY_API, {
+                method: 'PUT',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json', 'X-RD-Panel': '1' },
+                body: JSON.stringify({ enabled: enable })
+            });
+            let data = null;
+            try { data = await res.json(); } catch (_) { /* empty */ }
+            economyBusy = false;
+            if (!res.ok) {
+                renderEconomy(economyData);
+                showEconomyError((data && (data.error || data.message)) || `Could not switch the economy (${res.status})`);
+                return;
+            }
+            renderEconomy(data);
+        } catch (_) {
+            economyBusy = false;
+            renderEconomy(economyData);
+            showEconomyError('Could not reach the server');
+        }
+    }
+
+    function wireEconomy() {
+        if (economyWired) return;
+        const button = document.getElementById('economySwitch');
+        if (!button) return;
+        economyWired = true;
+        button.addEventListener('click', switchEconomy);
     }
 
     /* --------------------------------------------------------- Performance */
@@ -7513,6 +7708,7 @@
         if (!plan.enough_space) problems.push(`Not enough free disk space: the zip may need up to ${formatBytes(plan.bytes)}.`);
         if (plan.server_state === 'unknown') problems.push('Server control isn\'t reporting whether the server is running, so it can\'t be stopped and restarted safely.');
         if (plan.queued) problems.push(`Season ${plan.season}'s end is already queued for the next restart.`);
+        if (plan.next_mods_error) problems.push(`The mods and plugins staged for the next season can't be read: ${plan.next_mods_error}`);
         return problems;
     }
 
@@ -7520,6 +7716,7 @@
         const confirm = byId('seasonEndConfirm');
         if (!confirm) return;
         confirm.disabled = !seasonPlan
+            || seasonModsBusy
             || seasonProblems(seasonPlan).length > 0
             || !byId('seasonEndAck').checked
             || !byId('seasonEndEnded').value
@@ -7627,6 +7824,7 @@
         byId('seasonEndWhenRestart').checked = true;
         byId('seasonEndWhenNow').checked = false;
         showError(byId('seasonEndError'), '');
+        resetSeasonMods();
         updateSeasonWhen();
         byId('seasonEndCancel').focus();
         try {
@@ -7634,6 +7832,7 @@
             if (!seasonEndOverlay.classList.contains('open')) return;
             seasonPlan = plan;
             renderSeasonPlan(plan);
+            loadSeasonMods();
             byId('seasonEndLoading').hidden = true;
             byId('seasonEndBody').hidden = false;
             byId('seasonEndStarted').focus();
@@ -7666,6 +7865,7 @@
                 next_season: Number(byId('seasonEndNextSeason').value),
                 next_theme: byId('seasonEndNextTheme').value.trim(),
                 seed: byId('seasonEndSeed').value.trim() || null,
+                mods_version: seasonModsVersion(),
                 at_next_restart: later
             });
             closeSeasonEnd();
@@ -7839,6 +8039,290 @@
         }
     }
 
+    /* --- The next season's mods and plugins (End season dialog)
+
+       Jars are staged on the server, outside anything it loads, and installed
+       by the season end while the server is down; see season/next_mods.rs.
+       This only shows what the server reports and sends what is asked: every
+       name and hash from a jar is set with textContent, and the server checks
+       the permission, the password and the jar itself regardless. */
+    const MODS_API = '/api/admin/mods';
+    /* The last /api/admin/mods answer, or null. */
+    let seasonModsState = null;
+    let seasonModsBusy = false;
+
+    const SIDE_LABELS = { required: 'Required', optional: 'Optional', server: 'Server only' };
+    const KIND_LABELS = { mods: 'mod', plugins: 'plugin' };
+
+    /* What End season sends back: the staged version the dialog showed. */
+    function seasonModsVersion() {
+        if (seasonModsState && seasonModsState.staged) return seasonModsState.staged.version;
+        return seasonPlan && seasonPlan.next_mods ? seasonPlan.next_mods.version : null;
+    }
+
+    function resetSeasonMods() {
+        seasonModsState = null;
+        seasonModsBusy = false;
+        const section = byId('seasonModsSection');
+        if (section) section.hidden = !(canAccess('mods.upload') || canAccess('season.end'));
+        const status = byId('seasonModsStatus');
+        if (status) status.textContent = '';
+        const password = byId('seasonModsPassword');
+        if (password) password.value = '';
+        showError(byId('seasonModsError'), '');
+    }
+
+    async function loadSeasonMods() {
+        if (!byId('seasonModsSection') || byId('seasonModsSection').hidden) return;
+        try {
+            renderSeasonMods(await seasonFetch(MODS_API));
+        } catch (err) {
+            showError(byId('seasonModsError'), err.message || 'Could not load the mods');
+        }
+    }
+
+    function shortHash(hash) {
+        const h = String(hash || '');
+        return h.length > 16 ? `${h.slice(0, 8)}…${h.slice(-8)}` : h;
+    }
+
+    /* A button that runs `action`, disabled while anything is changing. */
+    function modsButton(label, title, action) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.title = title;
+        button.disabled = seasonModsBusy;
+        button.addEventListener('click', action);
+        return button;
+    }
+
+    function renderSeasonMods(state) {
+        seasonModsState = state;
+        const staged = state.staged || { uploads: [], removals: [], notes: [], empty: true };
+        const current = state.current || [];
+        const canChange = !!state.can_change && canAccess('mods.upload');
+        const editable = canChange && !state.frozen && !seasonModsBusy;
+
+        const frozen = byId('seasonModsFrozen');
+        frozen.textContent = state.frozen || '';
+        frozen.hidden = !state.frozen;
+        byId('seasonModsUpload').hidden = !canChange || !!state.frozen;
+        const modCount = current.filter(c => c.kind === 'mods').length;
+        const pluginCount = current.length - modCount;
+        byId('seasonModsIntro').textContent = canChange
+            ? 'Upload new or updated jars here. They are checked and kept aside, and only installed when the season ends, ' +
+              'while the server is stopped. A jar for a mod or plugin the server already has replaces it; replaced and ' +
+              'removed jars are kept in .rd-replaced/ on the server.'
+            : 'What ending the season installs. Changing it needs the mods.upload permission.';
+
+        const changes = byId('seasonModsChanges');
+        changes.textContent = '';
+        if (staged.empty) {
+            const li = document.createElement('li');
+            li.textContent = `No changes staged: the next season keeps this season's ${modCount} mod${modCount === 1 ? '' : 's'} and ${pluginCount} plugin${pluginCount === 1 ? '' : 's'}.`;
+            changes.appendChild(li);
+        }
+        for (const item of staged.uploads || []) {
+            const li = document.createElement('li');
+            li.appendChild(document.createTextNode(`Add ${KIND_LABELS[item.kind] || item.kind} ${item.name}${item.version ? ' ' + item.version : ''} `));
+            const meta = document.createElement('span');
+            meta.className = 'mod-meta';
+            const replaces = (item.replaces || []).length ? ` · replaces ${item.replaces.join(', ')}` : '';
+            meta.textContent = `(${item.file}, ${formatBytes(item.size)})${replaces} · uploaded by ${item.uploaded_by} · sha256 `;
+            const hash = document.createElement('span');
+            hash.className = 'mod-hash';
+            hash.textContent = shortHash(item.sha256);
+            hash.title = item.sha256 || '';
+            meta.appendChild(hash);
+            li.appendChild(meta);
+            if (editable) {
+                li.appendChild(modsButton('Remove', `Take ${item.file} out of the next season`,
+                    () => changeSeasonMods(() => seasonFetch(`${MODS_API}/staged/${item.kind}/${encodeURIComponent(item.file)}`, {
+                        method: 'DELETE', headers: { 'X-RD-Panel': '1' }
+                    }))));
+            }
+            changes.appendChild(li);
+        }
+        for (const item of staged.removals || []) {
+            const li = document.createElement('li');
+            li.appendChild(document.createTextNode(`Remove ${KIND_LABELS[item.kind] || item.kind} ${item.file} `));
+            const meta = document.createElement('span');
+            meta.className = 'mod-meta';
+            meta.textContent = `· marked by ${item.by}`;
+            li.appendChild(meta);
+            if (editable) {
+                li.appendChild(modsButton('Keep', `Keep ${item.file} next season`,
+                    () => setSeasonModRemoval(item.kind, item.file, false)));
+            }
+            changes.appendChild(li);
+        }
+
+        const notes = byId('seasonModsNotes');
+        notes.textContent = '';
+        for (const note of [...(staged.notes || []), ...(state.sides_error ? [state.sides_error] : [])]) {
+            const li = document.createElement('li');
+            li.textContent = note;
+            notes.appendChild(li);
+        }
+
+        const leaving = staged.leaving || 0;
+        byId('seasonModsCurrentLabel').textContent =
+            `This season: ${modCount} mod${modCount === 1 ? '' : 's'}, ${pluginCount} plugin${pluginCount === 1 ? '' : 's'}` +
+            (leaving ? ` (${leaving} leaving next season)` : '');
+
+        const sides = {};
+        for (const m of state.sides || []) sides[m.file] = m;
+        const body = byId('seasonModsTable').querySelector('tbody');
+        body.textContent = '';
+        for (const jar of current) {
+            const tr = document.createElement('tr');
+
+            const name = document.createElement('td');
+            name.appendChild(document.createTextNode(`${jar.name} `));
+            const version = document.createElement('span');
+            version.className = 'mod-version';
+            version.textContent = jar.version + (jar.kind === 'plugins' ? ' (plugin)' : '');
+            name.appendChild(version);
+            const file = document.createElement('span');
+            file.className = 'mod-file';
+            file.textContent = jar.file;
+            name.appendChild(file);
+            tr.appendChild(name);
+
+            const players = document.createElement('td');
+            const side = sides[jar.file];
+            if (jar.kind !== 'mods' || !side) {
+                players.textContent = jar.kind === 'mods' ? '—' : 'Server only';
+            } else if (canChange) {
+                const select = document.createElement('select');
+                select.setAttribute('aria-label', `Who needs ${jar.name}`);
+                select.title = side.reason || '';
+                const choices = [['auto', `Auto: ${SIDE_LABELS[side.detected] || side.detected}`],
+                                 ['required', 'Required'], ['optional', 'Optional'], ['server', 'Server only']];
+                for (const [value, label] of choices) {
+                    const option = document.createElement('option');
+                    option.value = value;
+                    option.textContent = label;
+                    select.appendChild(option);
+                }
+                select.value = side.overridden ? side.side : 'auto';
+                select.disabled = seasonModsBusy;
+                select.addEventListener('change', () => setSeasonModSide(side.key, select.value));
+                players.appendChild(select);
+            } else {
+                players.textContent = SIDE_LABELS[side.side] || side.side;
+                players.title = side.reason || '';
+            }
+            tr.appendChild(players);
+
+            const next = document.createElement('td');
+            if (jar.replaced_by) {
+                next.className = 'mod-replaced';
+                next.textContent = `Replaced by ${jar.replaced_by}`;
+            } else if (editable) {
+                const label = document.createElement('label');
+                label.className = 'poll-check';
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.checked = !!jar.removed;
+                box.addEventListener('change', () => setSeasonModRemoval(jar.kind, jar.file, box.checked));
+                const text = document.createElement('span');
+                text.textContent = 'Remove';
+                label.appendChild(box);
+                label.appendChild(text);
+                next.appendChild(label);
+            } else {
+                next.textContent = jar.removed ? 'Removed' : 'Kept';
+            }
+            tr.appendChild(next);
+            body.appendChild(tr);
+        }
+        updateSeasonConfirm();
+    }
+
+    /* Run one change; the server answers with the new overview. */
+    async function changeSeasonMods(request) {
+        if (seasonModsBusy) return;
+        seasonModsBusy = true;
+        showError(byId('seasonModsError'), '');
+        updateSeasonConfirm();
+        try {
+            const state = await request();
+            seasonModsBusy = false;
+            renderSeasonMods(state);
+        } catch (err) {
+            seasonModsBusy = false;
+            showError(byId('seasonModsError'), err.message || 'Could not change the mods');
+            await loadSeasonMods();
+        }
+        updateSeasonConfirm();
+    }
+
+    function setSeasonModRemoval(kind, file, remove) {
+        return changeSeasonMods(() => seasonWrite(`${MODS_API}/removals`, 'PUT', { kind, file, remove }));
+    }
+
+    function setSeasonModSide(key, value) {
+        return changeSeasonMods(() => seasonWrite(`${MODS_API}/sides`, 'PUT', { key, side: value === 'auto' ? null : value }));
+    }
+
+    /* Every chosen jar, one request each, so one bad jar doesn't stop the rest. */
+    async function uploadSeasonMods() {
+        if (seasonModsBusy || !canAccess('mods.upload')) return;
+        const pick = (id, kind) => Array.from((byId(id) && byId(id).files) || []).map(file => ({ kind, file }));
+        const queue = [...pick('seasonModsFileMods', 'mods'), ...pick('seasonModsFilePlugins', 'plugins')];
+        const error = byId('seasonModsError');
+        const status = byId('seasonModsStatus');
+        if (!queue.length) {
+            showError(error, 'Choose one or more .jar files first.');
+            return;
+        }
+        const limit = seasonModsState && seasonModsState.limits ? seasonModsState.limits.max_jar_bytes : Infinity;
+        const failed = [];
+        const ready = queue.filter(({ file }) => {
+            if (!/\.jar$/.test(file.name)) failed.push(`${file.name}: not a .jar file`);
+            else if (file.size > limit) failed.push(`${file.name}: larger than ${formatBytes(limit)}`);
+            else return true;
+            return false;
+        });
+        const password = byId('seasonModsPassword').value;
+        seasonModsBusy = true;
+        showError(error, '');
+        updateSeasonConfirm();
+        byId('seasonModsUploadButton').disabled = true;
+        let staged = 0;
+        for (let i = 0; i < ready.length; i++) {
+            const { kind, file } = ready[i];
+            status.textContent = `Uploading ${i + 1} of ${ready.length}: ${file.name}…`;
+            const form = new FormData();
+            form.append('password', password);
+            form.append('file', file, file.name);
+            try {
+                const result = await seasonFetch(`${MODS_API}/staged/${kind}`, {
+                    method: 'POST', headers: { 'X-RD-Panel': '1' }, body: form
+                });
+                staged++;
+                if (result && result.overview) seasonModsState = result.overview;
+            } catch (err) {
+                failed.push(`${file.name}: ${err.message || 'refused'}`);
+                // A wrong password fails every one the same way.
+                if (err.status === 401 || err.status === 400 && /password/i.test(err.message || '')) {
+                    for (const rest of ready.slice(i + 1)) failed.push(`${rest.file.name}: not sent`);
+                    break;
+                }
+            }
+        }
+        seasonModsBusy = false;
+        byId('seasonModsUploadButton').disabled = false;
+        for (const id of ['seasonModsFileMods', 'seasonModsFilePlugins']) if (byId(id)) byId(id).value = '';
+        byId('seasonModsPassword').value = '';
+        status.textContent = staged ? `Staged ${staged} jar${staged === 1 ? '' : 's'} for the next season.` : '';
+        showError(error, failed.join('\n'));
+        if (seasonModsState) renderSeasonMods(seasonModsState);
+        await loadSeasonMods();
+    }
+
     /* Called each time the Archives view is shown. */
     function archivesInit() {
         applyArchivesPermissions();
@@ -7878,6 +8362,8 @@
             if (endCancel) endCancel.addEventListener('click', closeSeasonEnd);
             const endConfirm = byId('seasonEndConfirm');
             if (endConfirm) endConfirm.addEventListener('click', confirmSeasonEnd);
+            const modsUpload = byId('seasonModsUploadButton');
+            if (modsUpload) modsUpload.addEventListener('click', uploadSeasonMods);
             if (seasonEndOverlay) {
                 seasonEndOverlay.addEventListener('keydown', e => {
                     if (e.key === 'Escape') closeSeasonEnd();

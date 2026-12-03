@@ -124,6 +124,7 @@ async fn console_routes_reject_anonymous_callers() {
         "/api/admin/console/files",
         "/api/admin/console/files/view?path=server.properties",
         "/api/admin/console/files/download?path=server.properties",
+        "/api/admin/console/economy",
     ] {
         let req = test::TestRequest::get().uri(uri).to_request();
         let resp = test::call_service(&app, req).await;
@@ -210,6 +211,56 @@ async fn console_routes_reject_anonymous_callers() {
             StatusCode::UNAUTHORIZED,
             "POST /api/admin/console/players/{action} must require an admin session"
         );
+    }
+}
+
+/// The mods routes: the staging ones need a session (and the right
+/// permission, checked further down), the website's three need none and only
+/// ever serve what is on the season's list.
+#[actix_web::test]
+async fn mod_routes_need_a_session_except_the_public_ones() {
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(lazy_state()))
+            .configure(configure_api),
+    )
+    .await;
+
+    for (method, uri) in [
+        ("GET", "/api/admin/mods"),
+        ("POST", "/api/admin/mods/staged/mods"),
+        ("POST", "/api/admin/mods/staged/plugins"),
+        ("POST", "/api/admin/mods/staged/bogus"),
+        ("DELETE", "/api/admin/mods/staged/mods/create.jar"),
+        ("PUT", "/api/admin/mods/removals"),
+        ("PUT", "/api/admin/mods/sides"),
+    ] {
+        let req = match method {
+            "GET" => test::TestRequest::get(),
+            "POST" => test::TestRequest::post(),
+            "DELETE" => test::TestRequest::delete(),
+            _ => test::TestRequest::put(),
+        }
+        .uri(uri)
+        .insert_header(("x-rd-panel", "1"))
+        .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri} needs a session");
+    }
+
+    // No server here: an empty list, and nothing to download.
+    let resp = test::call_service(&app, test::TestRequest::get().uri("/api/season/mods").to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["mods"], serde_json::json!([]));
+    assert_eq!(body["bundle_url"], serde_json::Value::Null);
+    for uri in [
+        "/api/season/mods/bundle.zip",
+        "/api/season/mods/files/create.jar",
+        "/api/season/mods/files/..%2Fserver.properties",
+    ] {
+        let resp = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
     }
 }
 
@@ -2605,6 +2656,268 @@ async fn ending_a_season_publishes_the_zip_and_record() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A jar with the given entries, as bytes.
+fn jar_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (path, body) in entries {
+        zip.start_file::<_, ()>(*path, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// A multipart body with a `password` field and a `file` field, as the panel
+/// sends it, and its content type.
+fn jar_upload_body(password: &str, file: &str, bytes: &[u8]) -> (Vec<u8>, String) {
+    let boundary = "----apirdtestboundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{password}\r\n").as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file}\"\r\n\
+             Content-Type: application/java-archive\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (body, format!("multipart/form-data; boundary={boundary}"))
+}
+
+#[actix_web::test]
+/// The next season's mods, end to end: staged by someone with mods.upload and
+/// their password, frozen while a season end is queued, refused if they
+/// changed since the dialog showed them, and installed by the season end --
+/// after the old season's mods were archived. Also the website's download
+/// routes, and staff's say on who needs a mod.
+async fn the_next_seasons_mods_are_staged_then_installed_by_the_season_end() {
+    let Some(pool) = shared_pool().await else {
+        eprintln!("skipping the_next_seasons_mods_are_staged_then_installed_by_the_season_end: TEST_DATABASE_URL not set");
+        return;
+    };
+    let _serialized = DB_TEST_LOCK.lock().await;
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
+
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query(r"DELETE FROM users WHERE username LIKE 'modtest\_%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM roles WHERE name LIKE 'modtest-%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM console_audit WHERE username LIKE 'modtest\_%'").execute(&pool).await.unwrap();
+    };
+    clean(pool.clone()).await;
+    let password_hash = bcrypt::hash("correct horse", 4).unwrap();
+    for (id, username, role, permission) in [
+        ("modtest-uploader-id", "modtest_uploader", "modtest-uploader", "mods.upload"),
+        ("modtest-ender-id", "modtest_ender", "modtest-ender", "season.end"),
+        ("modtest-other-id", "modtest_other", "modtest-other", "season.archives"),
+    ] {
+        sqlx::query("INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)")
+            .bind(id).bind(username).bind(&password_hash).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO roles (name, description, is_system) VALUES (?, '', FALSE)")
+            .bind(role).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO role_permissions (role_id, permission) SELECT id, ? FROM roles WHERE name = ?")
+            .bind(permission).bind(role).execute(&pool).await.unwrap();
+        grant_role(&pool, id, role).await;
+    }
+
+    let base = std::env::temp_dir().join(format!("apird-mods-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for dir in ["server/world/region", "server/mods", "server/plugins/ServerSideUtils", "content", "control", "data"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    std::fs::write(
+        base.join("server/plugins/ServerSideUtils/season.json"),
+        r#"{"season":9,"theme":"S8 reboot","minecraft":"1.21.1","world":"world"}"#,
+    )
+    .unwrap();
+    std::fs::write(base.join("server/world/level.dat"), b"level").unwrap();
+    let create_toml = |v: &str| format!("[[mods]]\nmodId=\"create\"\ndisplayName=\"Create\"\nversion=\"{v}\"\n");
+    std::fs::write(base.join("server/mods/create-6.0.6.jar"), jar_bytes(&[("META-INF/neoforge.mods.toml", &create_toml("6.0.6"))])).unwrap();
+    std::fs::write(
+        base.join("server/mods/pricecore-1.0.0.jar"),
+        jar_bytes(&[("META-INF/neoforge.mods.toml", "[[mods]]\nmodId=\"pricecore\"\ndisplayTest=\"IGNORE_SERVER_VERSION\"\n")]),
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("server/plugins/EssentialsX-2.21.jar"),
+        jar_bytes(&[("plugin.yml", "name: Essentials\nversion: 2.21\nmain: a.B\n")]),
+    )
+    .unwrap();
+    std::fs::write(base.join("control/status"), "false\n").unwrap();
+
+    let (sidecar, _) = fake_sidecar(base.join("control"));
+    let mut state = test_state(pool.clone());
+    let path = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    state.config.season_override_path = path("server/plugins/ServerSideUtils/season-override.json");
+    state.config.minecraft_server_dir = path("server");
+    state.config.mods_dir = path("server/mods");
+    state.config.plugins_dir = path("server/plugins");
+    state.config.season_info_path = path("server/plugins/ServerSideUtils/season.json");
+    state.config.server_properties_path = path("server/server.properties");
+    state.config.seasons_path = path("content");
+    state.config.archives_dir = path("archives");
+    state.config.control_dir = path("control");
+    state.config.season_pending_path = path("data/season-end-pending.json");
+    state.config.mod_staging_dir = path("data/next-season-mods");
+    state.config.mod_sides_path = path("data/mod-sides.json");
+    state.config.mod_bundle_dir = path("data/mod-bundles");
+    state.config.restart_schedule_path = path("data/restart-schedule.json");
+    let app = test::init_service(App::new().app_data(web::Data::new(state)).configure(configure_api)).await;
+
+    let uploader = session_cookie("modtest_uploader", "modtest-uploader-id");
+    let ender = session_cookie("modtest_ender", "modtest-ender-id");
+    let other = session_cookie("modtest_other", "modtest-other-id");
+    let get = |uri: &str, who: &actix_web::cookie::Cookie<'static>| {
+        test::TestRequest::get().uri(uri).cookie(who.clone()).to_request()
+    };
+    let upload = |who: &actix_web::cookie::Cookie<'static>, kind: &str, password: &str, file: &str, bytes: &[u8], panel: bool| {
+        let (body, content_type) = jar_upload_body(password, file, bytes);
+        let mut req = test::TestRequest::post()
+            .uri(&format!("/api/admin/mods/staged/{kind}"))
+            .cookie(who.clone())
+            .insert_header(("content-type", content_type));
+        if panel {
+            req = req.insert_header(("x-rd-panel", "1"));
+        }
+        req.set_payload(body).to_request()
+    };
+    let put = |who: &actix_web::cookie::Cookie<'static>, uri: &str, body: serde_json::Value| {
+        test::TestRequest::put().uri(uri).cookie(who.clone()).insert_header(("x-rd-panel", "1")).set_json(body).to_request()
+    };
+
+    // Who can see, and who can change.
+    assert_eq!(test::call_service(&app, get("/api/admin/mods", &other)).await.status(), StatusCode::FORBIDDEN);
+    let resp = test::call_service(&app, get("/api/admin/mods", &ender)).await;
+    assert_eq!(resp.status(), StatusCode::OK, "season.end sees what End season will install");
+    let seen: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(seen["can_change"], false);
+    assert_eq!(seen["staged"]["empty"], true);
+
+    let create7 = jar_bytes(&[("META-INF/neoforge.mods.toml", &create_toml("6.0.7"))]);
+    assert_eq!(test::call_service(&app, upload(&ender, "mods", "correct horse", "create-6.0.7.jar", &create7, true)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(test::call_service(&app, upload(&uploader, "mods", "correct horse", "create-6.0.7.jar", &create7, false)).await.status(), StatusCode::FORBIDDEN, "panel only");
+    assert_eq!(test::call_service(&app, upload(&uploader, "mods", "wrong", "create-6.0.7.jar", &create7, true)).await.status(), StatusCode::UNAUTHORIZED, "the password is checked");
+    assert_eq!(test::call_service(&app, upload(&uploader, "mods", "correct horse", "../create.jar", &create7, true)).await.status(), StatusCode::OK, "a folder in the name is dropped");
+    let resp = test::call_service(&app, upload(&uploader, "mods", "correct horse", "create-6.0.7.jar", &create7, true)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "the same mod twice");
+    let dir_entries = |rel: &str| -> Vec<String> {
+        let mut n: Vec<String> = std::fs::read_dir(base.join(rel)).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        n.sort();
+        n
+    };
+    assert_eq!(dir_entries("data/next-season-mods/mods"), ["create.jar"]);
+    let resp = test::call_service(&app, test::TestRequest::delete().uri("/api/admin/mods/staged/mods/create.jar").cookie(uploader.clone()).insert_header(("x-rd-panel", "1")).to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = test::call_service(&app, upload(&uploader, "mods", "correct horse", "create-6.0.7.jar", &create7, true)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["uploaded"]["name"], "Create");
+    assert_eq!(body["overview"]["staged"]["uploads"][0]["replaces"], serde_json::json!(["create-6.0.6.jar"]));
+    let essentials = jar_bytes(&[("plugin.yml", "name: Essentials\nmain: a.B\n")]);
+    assert_eq!(test::call_service(&app, upload(&uploader, "mods", "correct horse", "EssentialsX-2.22.jar", &essentials, true)).await.status(), StatusCode::BAD_REQUEST, "a plugin isn't a mod");
+    assert_eq!(test::call_service(&app, upload(&uploader, "plugins", "correct horse", "notes.txt", b"hi", true)).await.status(), StatusCode::BAD_REQUEST);
+    let resp = test::call_service(&app, put(&uploader, "/api/admin/mods/removals", serde_json::json!({ "kind": "plugins", "file": "EssentialsX-2.21.jar", "remove": true }))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The website: server-only mods are left out; staff can say otherwise.
+    let public = |app_resp: serde_json::Value| -> Vec<String> {
+        app_resp["mods"].as_array().unwrap().iter().map(|m| m["file"].as_str().unwrap().to_string()).collect()
+    };
+    let resp = test::call_service(&app, test::TestRequest::get().uri("/api/season/mods").to_request()).await;
+    assert_eq!(public(test::read_body_json(resp).await), ["create-6.0.6.jar"], "this season's, not the staged one");
+    let resp = test::call_service(&app, put(&uploader, "/api/admin/mods/sides", serde_json::json!({ "key": "pricecore", "side": "required" }))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(test::call_service(&app, put(&ender, "/api/admin/mods/sides", serde_json::json!({ "key": "create", "side": "server" }))).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(test::call_service(&app, put(&uploader, "/api/admin/mods/sides", serde_json::json!({ "key": "nonexistent", "side": "server" }))).await.status(), StatusCode::NOT_FOUND);
+    let resp = test::call_service(&app, test::TestRequest::get().uri("/api/season/mods").to_request()).await;
+    assert_eq!(public(test::read_body_json(resp).await), ["create-6.0.6.jar", "pricecore-1.0.0.jar"]);
+    let resp = test::call_service(&app, put(&uploader, "/api/admin/mods/sides", serde_json::json!({ "key": "pricecore", "side": null }))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = test::call_service(&app, test::TestRequest::get().uri("/api/season/mods/files/create-6.0.6.jar").to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("content-disposition").unwrap().to_str().unwrap().contains("create-6.0.6.jar"));
+    let resp = test::call_service(&app, test::TestRequest::get().uri("/api/season/mods/files/pricecore-1.0.0.jar").to_request()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "server-only jars are never served");
+    let resp = test::call_service(&app, test::TestRequest::get().uri("/api/season/mods/bundle.zip").to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("content-disposition").unwrap().to_str().unwrap().contains("Season_9_mods.zip"));
+
+    // End season, with the staged version the dialog showed.
+    let resp = test::call_service(&app, get("/api/admin/season/current", &ender)).await;
+    let plan: serde_json::Value = test::read_body_json(resp).await;
+    let version = plan["next_mods"]["version"].as_str().unwrap().to_string();
+    assert_eq!(plan["next_mods"]["leaving"], 2);
+    let end = |mods_version: &str, later: bool| {
+        test::TestRequest::post()
+            .uri("/api/admin/season/end")
+            .cookie(ender.clone())
+            .insert_header(("x-rd-panel", "1"))
+            .set_json(serde_json::json!({
+                "season": 9, "started": null, "ended": "2026-12-03", "additional_info": "",
+                "next_season": 10, "next_theme": "Glacier", "seed": null,
+                "mods_version": mods_version, "at_next_restart": later
+            }))
+            .to_request()
+    };
+    assert_eq!(test::call_service(&app, end("stale", true)).await.status(), StatusCode::CONFLICT, "not what was reviewed");
+
+    // Queued: the staged mods are frozen until it runs or is cancelled.
+    assert_eq!(test::call_service(&app, end(&version, true)).await.status(), StatusCode::OK);
+    let spark = jar_bytes(&[("META-INF/neoforge.mods.toml", "[[mods]]\nmodId=\"spark\"\n")]);
+    let resp = test::call_service(&app, upload(&uploader, "mods", "correct horse", "spark.jar", &spark, true)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT, "frozen while queued");
+    let resp = test::call_service(&app, test::TestRequest::delete().uri("/api/admin/season/pending").cookie(ender.clone()).insert_header(("x-rd-panel", "1")).to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    assert_eq!(test::call_service(&app, end(&version, false)).await.status(), StatusCode::ACCEPTED);
+    let mut job = serde_json::Value::Null;
+    for _ in 0..100 {
+        let resp = test::call_service(&app, get("/api/admin/season/end/status", &ender)).await;
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        job = body["job"].clone();
+        if job["state"] != "running" {
+            break;
+        }
+        actix_web::rt::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(job["state"], "done", "{job}");
+    assert!(job["notes"].to_string().contains("Installed 1 staged jar(s)"), "{job}");
+
+    // The archive has the old season's mods; the server has the new ones.
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(base.join("archives/Season_9.json")).unwrap()).unwrap();
+    assert_eq!(record["mods"][0], serde_json::json!({ "name": "Create", "version": "6.0.6" }));
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(base.join("content/Season_9.zip")).unwrap()).unwrap();
+    assert!(zip.by_name("Season_9/mods/create-6.0.6.jar").is_ok());
+    assert_eq!(dir_entries("server/mods"), ["create-6.0.7.jar", "pricecore-1.0.0.jar"]);
+    assert_eq!(dir_entries("server/plugins"), ["ServerSideUtils"], "the removed plugin's jar went; folders stay");
+    let replaced = dir_entries("server/.rd-replaced");
+    assert_eq!(replaced.len(), 1);
+    assert!(base.join("server/.rd-replaced").join(&replaced[0]).join("plugins/EssentialsX-2.21.jar").is_file());
+    assert!(base.join("server/.rd-replaced").join(&replaced[0]).join("mods/create-6.0.6.jar").is_file());
+    let resp = test::call_service(&app, get("/api/admin/mods", &uploader)).await;
+    let after: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(after["staged"]["empty"], true, "staging starts empty for the season after");
+
+    // Every change is in the audit log, the refused upload too.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT command, outcome FROM console_audit WHERE username = 'modtest_uploader' AND kind = 'mods' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(rows.contains(&("upload mods/create-6.0.7.jar".to_string(), "failed".to_string())), "{rows:?}");
+    assert!(rows.contains(&("upload mods/create-6.0.7.jar".to_string(), "ok".to_string())), "{rows:?}");
+    assert!(rows.contains(&("drop plugins/EssentialsX-2.21.jar".to_string(), "ok".to_string())), "{rows:?}");
+    assert!(rows.contains(&("mark pricecore as required".to_string(), "ok".to_string())), "{rows:?}");
+
+    sidecar.abort();
+    clean(pool).await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A stand-in for the mc-control sidecar: answers every command queued in
 /// `control`, keeps the status file in step, and records the order.
 fn fake_sidecar(control: std::path::PathBuf) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -2739,6 +3052,105 @@ async fn the_end_season_job_runs_without_a_database() {
     assert_eq!(p.state, "failed");
     assert_eq!(seen.lock().unwrap().len(), 2, "no further stop or start");
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The Console view's economy switch: anyone watching the console sees it,
+/// only `economy.manage` flips it, from the panel, and each flip is audited.
+#[actix_web::test]
+async fn the_economy_is_switched_from_the_panel_by_economy_manage_only() {
+    let Some(pool) = shared_pool().await else {
+        eprintln!("skipping the_economy_is_switched_from_the_panel_by_economy_manage_only: TEST_DATABASE_URL not set");
+        return;
+    };
+    let _serialized = DB_TEST_LOCK.lock().await;
+
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query(r"DELETE FROM users WHERE username LIKE 'econtest\_%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM roles WHERE name LIKE 'econtest-%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM console_audit WHERE username LIKE 'econtest\_%'").execute(&pool).await.unwrap();
+    };
+    clean(pool.clone()).await;
+    for (id, name, role, perms) in [
+        ("econtest-viewer", "econtest_viewer", "econtest-viewer", &["console.view"][..]),
+        ("econtest-manager", "econtest_manager", "econtest-manager", &["console.view", "economy.manage"][..]),
+    ] {
+        sqlx::query("INSERT INTO users (id, username, password_hash) VALUES (?, ?, 'x')")
+            .bind(id).bind(name).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO roles (name, description, is_system) VALUES (?, '', FALSE)")
+            .bind(role).execute(&pool).await.unwrap();
+        for permission in perms {
+            sqlx::query("INSERT INTO role_permissions (role_id, permission) SELECT id, ? FROM roles WHERE name = ?")
+                .bind(permission).bind(role).execute(&pool).await.unwrap();
+        }
+        grant_role(&pool, id, role).await;
+    }
+
+    let base = std::env::temp_dir().join(format!("apird-economy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let file = base.join("plugins/ServerSideUtils/economy.json");
+    let mut state = test_state(pool.clone());
+    state.config.economy_path = file.to_string_lossy().into_owned();
+    let app = test::init_service(App::new().app_data(web::Data::new(state)).configure(configure_api)).await;
+
+    let viewer = session_cookie("econtest_viewer", "econtest-viewer");
+    let manager = session_cookie("econtest_manager", "econtest-manager");
+    let get = |cookie: &actix_web::cookie::Cookie<'static>| {
+        test::TestRequest::get().uri("/api/admin/console/economy").cookie(cookie.clone()).to_request()
+    };
+    let put = |cookie: &actix_web::cookie::Cookie<'static>, enabled: bool, panel: bool| {
+        let req = test::TestRequest::put().uri("/api/admin/console/economy").cookie(cookie.clone());
+        let req = if panel { req.insert_header(("x-rd-panel", "1")) } else { req };
+        req.set_json(serde_json::json!({ "enabled": enabled })).to_request()
+    };
+
+    // No file yet: off, as the plugin reads it.
+    let resp = test::call_service(&app, get(&viewer)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["enabled"], false);
+
+    // Watching the console isn't enough to switch it, and the panel header is required.
+    assert_eq!(test::call_service(&app, put(&viewer, true, true)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(test::call_service(&app, put(&manager, true, false)).await.status(), StatusCode::FORBIDDEN);
+    assert!(!file.exists(), "nothing written by a refused request");
+
+    let resp = test::call_service(&app, put(&manager, true, true)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["changed_by"], "econtest_manager");
+    let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(on_disk["enabled"], true, "the key ServerSideUtils reads");
+    let body: serde_json::Value = test::read_body_json(test::call_service(&app, get(&viewer)).await).await;
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["changed_by"], "econtest_manager");
+
+    assert_eq!(test::call_service(&app, put(&manager, false, true)).await.status(), StatusCode::OK);
+    let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(on_disk["enabled"], false);
+
+    // A file the plugin would refuse shows as off, with the reason.
+    std::fs::write(&file, "{ not json").unwrap();
+    let body: serde_json::Value = test::read_body_json(test::call_service(&app, get(&viewer)).await).await;
+    assert_eq!(body["enabled"], false);
+    assert!(body["problem"].as_str().unwrap().contains("not valid JSON"));
+
+    let audited: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT username, command, outcome FROM console_audit WHERE username LIKE 'econtest\\_%' AND kind = 'economy' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        [
+            ("econtest_manager".to_string(), "turn the economy on".to_string(), "ok".to_string()),
+            ("econtest_manager".to_string(), "turn the economy off".to_string(), "ok".to_string()),
+        ]
+    );
+
+    clean(pool).await;
     let _ = std::fs::remove_dir_all(&base);
 }
 

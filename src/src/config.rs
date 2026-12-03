@@ -97,8 +97,24 @@ pub struct AppConfig {
     pub season_pending_path: String,
     /// The daily restart schedule the API runs (`restart-schedule.json`).
     pub restart_schedule_path: String,
+    /// Whether the server economy is on (`economy.json`), written by the
+    /// Console view and re-read by ServerSideUtils every two seconds.
+    pub economy_path: String,
     /// Season archive records, served by the website at `/archives/`.
     pub archives_dir: String,
+    /// The server's plugin jars. Read for the next season's plugin list and
+    /// written only by "End season", when it installs staged plugins.
+    pub plugins_dir: String,
+    /// Mods and plugins uploaded for the next season, waiting for it
+    /// (`season::next_mods`). Must be outside the server directory, so the
+    /// server never loads a staged jar, and outside the web root.
+    pub mod_staging_dir: String,
+    /// Which mods staff have said players need, or don't (`mod-sides.json`),
+    /// overriding what the jars' own metadata suggests.
+    pub mod_sides_path: String,
+    /// The "download every mod" zip for the website, built when the mod list
+    /// changes. Derived data: safe to delete at any time.
+    pub mod_bundle_dir: String,
     pub media_path: String,
     pub cors_origin: String,
     pub private_dir: String,
@@ -273,7 +289,24 @@ impl AppConfig {
                 "RESTART_SCHEDULE_PATH",
                 "/home/useradmin/api/mainapi/data/restart-schedule.json",
             ),
+            economy_path: optional(
+                "ECONOMY_PATH",
+                "/mcserver/plugins/ServerSideUtils/economy.json",
+            ),
             archives_dir: optional("ARCHIVES_DIR", "/usr/share/nginx/html/archives"),
+            plugins_dir: optional("PLUGINS_DIR", "/mcserver/plugins"),
+            mod_staging_dir: optional(
+                "MOD_STAGING_DIR",
+                "/home/useradmin/api/mainapi/data/next-season-mods",
+            ),
+            mod_sides_path: optional(
+                "MOD_SIDES_PATH",
+                "/home/useradmin/api/mainapi/data/mod-sides.json",
+            ),
+            mod_bundle_dir: optional(
+                "MOD_BUNDLE_DIR",
+                "/home/useradmin/api/mainapi/data/mod-bundles",
+            ),
             media_path: optional("MEDIA_PATH", "C:/server/media"),
             cors_origin: optional("CORS_ORIGIN", "https://bakosmp.go.ro"),
             private_dir: optional("PRIVATE_DIR", "private"),

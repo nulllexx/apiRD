@@ -3,7 +3,9 @@
 //! serves for every season.
 
 pub mod archive;
+pub mod client_mods;
 pub mod end;
 pub mod pending;
 pub mod mods;
+pub mod next_mods;
 pub mod reset;

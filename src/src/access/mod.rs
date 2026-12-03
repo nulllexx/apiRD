@@ -81,6 +81,16 @@ pub enum Permission {
     /// Upload new config files and images to the game server. Replacing an
     /// existing file also needs `ConsoleEdit`.
     ConsoleUpload,
+    /// Upload mod and plugin jars for the next season, choose which current
+    /// ones it drops, and say which mods players need to download. The highest
+    /// trust there is: a jar is code the server runs, as root. Uploads are
+    /// only staged; nothing is installed until a season ends (`SeasonEnd`),
+    /// and the rules that hold regardless are in `season::next_mods`.
+    ModsUpload,
+    /// Turn the server economy -- the shop, selling, `/sendmoney` and the
+    /// balance on the scoreboard -- on or off. Seeing whether it is on needs
+    /// only `ConsoleView`.
+    EconomyManage,
     /// End the season: archive the world and mods to the website and write
     /// its archive record.
     SeasonEnd,
@@ -101,7 +111,7 @@ pub enum Permission {
 }
 
 impl Permission {
-    pub const ALL: [Permission; 22] = [
+    pub const ALL: [Permission; 24] = [
         Permission::PanelAccess,
         Permission::UsersView,
         Permission::UsersModerate,
@@ -118,6 +128,8 @@ impl Permission {
         Permission::ConsoleFiles,
         Permission::ConsoleEdit,
         Permission::ConsoleUpload,
+        Permission::ModsUpload,
+        Permission::EconomyManage,
         Permission::SeasonEnd,
         Permission::SeasonArchives,
         Permission::PollsManage,
@@ -144,6 +156,8 @@ impl Permission {
             Permission::ConsoleFiles => "console.files",
             Permission::ConsoleEdit => "console.edit",
             Permission::ConsoleUpload => "console.upload",
+            Permission::ModsUpload => "mods.upload",
+            Permission::EconomyManage => "economy.manage",
             Permission::SeasonEnd => "season.end",
             Permission::SeasonArchives => "season.archives",
             Permission::PollsManage => "polls.manage",
@@ -178,6 +192,13 @@ impl Permission {
                 "Edit the game server's config files (high trust: configs control how mods behave)"
             }
             Permission::ConsoleUpload => "Upload new config files and images to the game server",
+            Permission::ModsUpload => {
+                "Upload mods and plugins for the next season, and choose which mods players download \
+                 (highest trust: jars run as code on the server)"
+            }
+            Permission::EconomyManage => {
+                "Turn the server economy on or off: the shop, selling, /sendmoney and balances"
+            }
             Permission::SeasonEnd => {
                 "End the season: publish the world and mods as a download and record the archive"
             }
@@ -208,7 +229,9 @@ impl Permission {
             | Permission::ConsolePlayers
             | Permission::ConsoleFiles
             | Permission::ConsoleEdit
-            | Permission::ConsoleUpload => "Game server",
+            | Permission::ConsoleUpload
+            | Permission::ModsUpload
+            | Permission::EconomyManage => "Game server",
             Permission::SeasonEnd | Permission::SeasonArchives => "Seasons",
             Permission::PollsManage | Permission::ChatPromptManage | Permission::WikiEdit => {
                 "Community"
@@ -385,6 +408,8 @@ pub mod perm {
         ConsoleFiles,
         ConsoleEdit,
         ConsoleUpload,
+        ModsUpload,
+        EconomyManage,
         SeasonEnd,
         SeasonArchives,
         PollsManage,
@@ -426,6 +451,8 @@ mod tests {
                 "console.files",
                 "console.edit",
                 "console.upload",
+                "mods.upload",
+                "economy.manage",
                 "season.end",
                 "season.archives",
                 "polls.manage",
