@@ -2877,8 +2877,12 @@
             <section id="seasonPending" class="card" hidden aria-live="polite">
                 <strong id="seasonPendingTitle"></strong>
                 <p id="seasonPendingDetail"></p>
+                <p id="seasonPendingArchived"></p>
                 <p id="seasonPendingError" class="archive-error" role="alert" style="display: none;"></p>
                 <div id="seasonPendingButtons">
+                    <button type="button" id="seasonPendingArchive">
+                        <i class="fas fa-box-archive" aria-hidden="true"></i> <span id="seasonPendingArchiveLabel">Archive now</span>
+                    </button>
                     <button type="button" id="seasonPendingRestart" class="btn-danger">
                         <i class="fas fa-rotate-right" aria-hidden="true"></i> Restart now
                     </button>
@@ -8253,7 +8257,9 @@
     /* The acknowledgement, hint and button say when the server is touched. */
     function updateSeasonWhen() {
         const later = byId('seasonEndWhenRestart').checked;
-        byId('seasonEndWhenHint').textContent = later ? `Nothing changes until then. ${nextRestartText()}` : '';
+        byId('seasonEndWhenHint').textContent = later
+            ? `The world is archived now, without a restart, and players keep playing. ${nextRestartText()}`
+            : '';
         const plan = seasonPlan;
         if (plan) {
             const worlds = plan.worlds || [];
@@ -8262,7 +8268,8 @@
             const steps = `the world is zipped, then ${worlds.join(', ')}${dims} ${worlds.length === 1 ? 'is' : 'are'} deleted ` +
                 'and the server starts on a new world. Players lose their inventories and progress.';
             byId('seasonEndAckText').textContent = later
-                ? `At the next restart, the server stays down while ${steps} A Stop does the same and leaves it down until the next Start.${kept}`
+                ? `The download is published straight away and replaced with the final world at the next restart. ` +
+                  `At that restart, the server stays down while ${steps} A Stop does the same and leaves it down until the next Start.${kept}`
                 : `The server is stopped now. While it is down ${steps}${kept}`;
         }
         const confirm = byId('seasonEndConfirm');
@@ -8391,7 +8398,13 @@
             closeSeasonEnd();
             if (later) {
                 renderSeasonPending({ pending: result.pending, next_restart: seasonNextRestart });
-                scheduleSeasonPoll(null);
+                if (result.job) {
+                    renderSeasonJob(result.job);
+                    scheduleSeasonPoll(result.job);
+                } else {
+                    showError(byId('seasonPendingError'), result.archive_skipped || '');
+                    scheduleSeasonPoll(null);
+                }
             } else {
                 renderSeasonJob(result);
                 scheduleSeasonPoll(result);
@@ -8410,10 +8423,11 @@
         seasonJobBox.classList.toggle('done', job.state === 'done');
         seasonJobBox.classList.toggle('failed', job.state === 'failed');
 
+        const archiving = job.kind === 'archive';
         byId('seasonJobTitle').textContent =
-            job.state === 'running' ? `Ending season ${job.season}: ${job.stage_label}…`
-            : job.state === 'done' ? `Season ${job.season} has ended`
-            : `Ending season ${job.season} failed`;
+            job.state === 'running' ? `${archiving ? 'Archiving' : 'Ending'} season ${job.season}: ${job.stage_label}…`
+            : job.state === 'done' ? (archiving ? `Season ${job.season} is archived` : `Season ${job.season} has ended`)
+            : `${archiving ? 'Archiving' : 'Ending'} season ${job.season} failed`;
         const percent = Math.max(0, Math.min(100, Math.round(job.percent || 0)));
         byId('seasonJobPercent').textContent = `${percent}%`;
         byId('seasonJobFill').style.width = `${percent}%`;
@@ -8517,8 +8531,33 @@
                 `${r.seed ? ` with seed ${r.seed}` : ''}. ${nextRestartText()} ` +
                 `Queued by ${pending.queued_by}, ${formatWhen(pending.queued_at)}.`;
         }
+        const early = !damaged && pending.archived;
+        byId('seasonPendingArchived').textContent = damaged ? ''
+            : early ? `The world was archived ${formatWhen(early.at)} by ${early.by} (${formatBytes(early.size)}), ` +
+                      'and players keep playing. The restart replaces it with the final world.'
+            : 'The world isn\'t archived yet.';
+        byId('seasonPendingArchiveLabel').textContent = early ? 'Archive again' : 'Archive now';
+        byId('seasonPendingArchive').hidden = !!damaged;
         byId('seasonPendingRestart').hidden = !!damaged;
+        if (!archivePendingError) showError(byId('seasonPendingError'), '');
+    }
+
+    /* Set while an Archive now that was refused should stay on screen across
+       the next status poll. */
+    let archivePendingError = false;
+
+    async function archivePendingSeason() {
+        if (!seasonPending || seasonPending.damaged) return;
         showError(byId('seasonPendingError'), '');
+        archivePendingError = false;
+        try {
+            const job = await seasonWrite(`${SEASON_API}/pending/archive`, 'POST', {});
+            renderSeasonJob(job);
+            scheduleSeasonPoll(job);
+        } catch (err) {
+            archivePendingError = true;
+            showError(byId('seasonPendingError'), err.message || 'Could not archive the world');
+        }
     }
 
     async function restartPendingSeason() {
@@ -8546,7 +8585,9 @@
     async function cancelPendingSeason() {
         const ok = await ask({
             title: 'Don\'t end the season?',
-            body: 'The queued season end is removed, and the next restart is an ordinary one.',
+            body: seasonPending && seasonPending.archived
+                ? 'The queued season end is removed, and so are the early archive\'s download and record. The next restart is an ordinary one.'
+                : 'The queued season end is removed, and the next restart is an ordinary one.',
             confirmLabel: 'Remove it'
         });
         if (!ok) return;
@@ -8942,6 +8983,8 @@
                 const el = byId(id);
                 if (el) el.addEventListener('change', updateSeasonWhen);
             }
+            const pendingArchive = byId('seasonPendingArchive');
+            if (pendingArchive) pendingArchive.addEventListener('click', archivePendingSeason);
             const pendingRestart = byId('seasonPendingRestart');
             if (pendingRestart) pendingRestart.addEventListener('click', restartPendingSeason);
             const pendingCancel = byId('seasonPendingCancel');

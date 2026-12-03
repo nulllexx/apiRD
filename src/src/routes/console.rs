@@ -270,6 +270,11 @@ pub(crate) async fn queue_power_action(
 ) -> Result<(String, Phase), AppError> {
     // Ending a season stops and starts the server itself, and deletes the
     // world while it is down; a start from here in the middle would race it.
+    if crate::season::end::archive_running() {
+        return Err(AppError::Conflict(
+            "The world is being archived (autosave is paused meanwhile); try again once that has finished".to_string(),
+        ));
+    }
     if crate::season::end::is_running() {
         return Err(AppError::Conflict(
             "A season is being ended; the server is started again when that finishes".to_string(),

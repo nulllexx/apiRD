@@ -66,12 +66,13 @@ fn spawn_end_job(
     request: end::EndRequest,
     by: String,
     leave_stopped: bool,
+    rearchive: bool,
     record: audit::Record,
     power_job: Option<String>,
 ) {
     let task_state = state.clone();
     actix_web::rt::spawn(async move {
-        end::run(task_state.clone(), job.clone(), request, by, leave_stopped).await;
+        end::run(task_state.clone(), job.clone(), request, by, leave_stopped, rearchive).await;
         let (outcome, detail) = match job.lock() {
             Ok(p) if p.state == "done" => (Outcome::Ok, p.zip_url.clone()),
             Ok(p) => (Outcome::Failed, p.error.clone()),
@@ -89,6 +90,52 @@ fn spawn_end_job(
         }
         audit::finish(&task_state.pool, &task_state.console.audit, record, outcome, detail.as_deref()).await;
     });
+}
+
+/// Archive the world early in the background, leaving the server running
+/// (see [`end::run_archive`]). `record` is its audit entry.
+fn spawn_archive_job(state: &web::Data<AppState>, job: end::Job, request: end::EndRequest, by: String, replace: bool, record: audit::Record) {
+    let task_state = state.clone();
+    actix_web::rt::spawn(async move {
+        end::run_archive(task_state.clone(), job.clone(), request, by, replace).await;
+        let (outcome, detail) = match job.lock() {
+            Ok(p) if p.state == "done" => (Outcome::Ok, p.zip_url.clone()),
+            Ok(p) => (Outcome::Failed, p.error.clone()),
+            Err(_) => (Outcome::Failed, None),
+        };
+        audit::finish(&task_state.pool, &task_state.console.audit, record, outcome, detail.as_deref()).await;
+    });
+}
+
+/// Start archiving the queued season's world now, if it can be. Returns the
+/// job, or why it wasn't started. Never fails the request it is part of.
+async fn start_early_archive(
+    state: &web::Data<AppState>,
+    username: &str,
+    queued: &pending::Pending,
+) -> Result<end::Progress, String> {
+    if let Some(why) = end::early_archive_blocker(state).await {
+        return Err(why);
+    }
+    let season = queued.request.season;
+    let job = end::begin_archive(season, username).ok_or_else(|| "A season job is already running".to_string())?;
+    let replace = queued.archived.is_some();
+    let command = format!(
+        "{} season {} now; its end is queued for the next restart",
+        if replace { "archive again" } else { "archive" },
+        season
+    );
+    let record = match audit::begin(&state.pool, username, Kind::Season, &command, None).await {
+        Ok(record) => record,
+        Err(e) => {
+            log::error!("season: refusing to archive unrecorded: {e}");
+            end::abandon(&job, "It couldn't be recorded in the audit log".to_string());
+            return Err("The archive couldn't be recorded in the audit log, so it wasn't started".to_string());
+        }
+    };
+    let progress = job.lock().map(|p| p.clone()).map_err(|_| "Job state lost".to_string())?;
+    spawn_archive_job(state, job, queued.request.clone(), username.to_string(), replace, record);
+    Ok(progress)
 }
 
 /// POST /api/admin/season/end -- end the season now (answers at once;
@@ -148,14 +195,29 @@ async fn end_season(
             None,
         )
         .await?;
-        let queued = pending::Pending { request, queued_by: admin.username.clone(), queued_at: chrono::Utc::now() };
+        let queued = pending::Pending {
+            request,
+            queued_by: admin.username.clone(),
+            queued_at: chrono::Utc::now(),
+            archived: None,
+        };
         let written = pending::write(&pending_path, &queued).await.map_err(|e| e.to_string());
         audit::settle(&state.pool, &state.console.audit, record, written).await.map_err(|e| {
             log::error!("season: couldn't queue the season end: {e}");
             AppError::Internal("The season end couldn't be queued".to_string())
         })?;
         log::info!("season: {} queued the end of season {} for the next restart", admin.username, queued.request.season);
-        return Ok(HttpResponse::Ok().json(serde_json::json!({ "pending": queued })));
+        // The world is archived now, with the server left running; the
+        // restart replaces it with the final world.
+        let (job, archive_skipped) = match start_early_archive(&state, &admin.username, &queued).await {
+            Ok(job) => (Some(job), None),
+            Err(why) => (None, Some(why)),
+        };
+        return Ok(HttpResponse::Ok().json(serde_json::json!({
+            "pending": queued,
+            "job": job,
+            "archive_skipped": archive_skipped,
+        })));
     }
 
     if pending::exists(&pending_path) {
@@ -184,7 +246,7 @@ async fn end_season(
     log::info!("season: {} is ending season {}", admin.username, request.season);
 
     let progress = job.lock().map(|p| p.clone()).map_err(|_| AppError::Internal("Job state lost".into()))?;
-    spawn_end_job(&state, job, request, admin.username.clone(), false, record, None);
+    spawn_end_job(&state, job, request, admin.username.clone(), false, false, record, None);
     Ok(HttpResponse::Accepted().json(progress))
 }
 
@@ -212,6 +274,7 @@ pub(crate) async fn end_queued_season(
         return Ok(None);
     }
     let leave_stopped = action == PowerAction::Stop;
+    let rearchive = queued.archived.is_some();
     let request = queued.request.clone();
     let job = end::begin(request.season, &queued.queued_by, leave_stopped)
         .ok_or_else(|| AppError::Conflict("A season is already being ended".to_string()))?;
@@ -246,7 +309,7 @@ pub(crate) async fn end_queued_season(
     let season = request.season;
     state.power_jobs.update(&power_job, |t| t.season_end = Some(season));
     log::info!("season: {username}'s {} ends season {season}", action.as_str());
-    spawn_end_job(state, job, request, queued.queued_by, leave_stopped, record, Some(power_job.clone()));
+    spawn_end_job(state, job, request, queued.queued_by, leave_stopped, rearchive, record, Some(power_job.clone()));
     Ok(Some((power_job, Phase::Queued)))
 }
 
@@ -284,8 +347,27 @@ async fn cancel_pending(
     if !pending::exists(&path) {
         return Err(AppError::Conflict("No season end is queued".to_string()));
     }
-    let record = audit_or_refuse(&state, &admin, Kind::Season, "cancel the season end queued for the next restart", None).await?;
-    let cleared = pending::clear(&path).await.map_err(|e| e.to_string());
+    if end::is_running() {
+        return Err(AppError::Conflict("The world is being archived; try again once that has finished".to_string()));
+    }
+    // An early archive goes with it: the season isn't over after all.
+    let early = pending::read(&path).await.ok().flatten().filter(|p| p.archived.is_some()).map(|p| p.request.season);
+    let command = match early {
+        Some(season) => format!("cancel the season end queued for the next restart, removing season {season}'s early archive"),
+        None => "cancel the season end queued for the next restart".to_string(),
+    };
+    let record = audit_or_refuse(&state, &admin, Kind::Season, &command, None).await?;
+    let cleared = async {
+        if let Some(season) = early {
+            let store = store(&state);
+            blocking(move || store.remove_early(season))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("the early archive couldn't be removed ({e})"))?;
+        }
+        pending::clear(&path).await.map_err(|e| e.to_string())
+    }
+    .await;
     audit::settle(&state.pool, &state.console.audit, record, cleared).await.map_err(|e| {
         log::error!("season: couldn't cancel the queued season end: {e}");
         AppError::Internal("The queued season end couldn't be cancelled".to_string())
@@ -306,6 +388,25 @@ async fn restart_pending(
     }
     let (job, phase) = queue_power_action(&state, &admin.username, PowerAction::Restart).await?;
     Ok(HttpResponse::Accepted().json(serde_json::json!({ "job": job, "phase": phase.as_str() })))
+}
+
+/// POST /api/admin/season/pending/archive -- archive the queued season's
+/// world now (or again), leaving the server running.
+async fn archive_pending(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    admin: Require<perm::SeasonEnd>,
+) -> Result<HttpResponse, AppError> {
+    require_panel_request(&req)?;
+    let queued = pending::read(&state.config.season_pending_path)
+        .await
+        .map_err(AppError::Conflict)?
+        .ok_or_else(|| AppError::Conflict("No season end is queued".to_string()))?;
+    if end::is_running() {
+        return Err(AppError::Conflict("A season job is already running".to_string()));
+    }
+    let job = start_early_archive(&state, &admin.username, &queued).await.map_err(AppError::Conflict)?;
+    Ok(HttpResponse::Accepted().json(job))
 }
 
 /// GET /api/admin/season/archives
@@ -401,6 +502,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/end/status", web::get().to(end_status))
             .route("/pending", web::delete().to(cancel_pending))
             .route("/pending/restart", web::post().to(restart_pending))
+            .route("/pending/archive", web::post().to(archive_pending))
             .route("/archives", web::get().to(list_archives))
             // One resource for both methods: a second one on the same path
             // would never be reached, the first answering 405 instead.

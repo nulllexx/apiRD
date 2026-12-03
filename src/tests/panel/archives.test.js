@@ -69,8 +69,9 @@ function buildPage() {
     el('ul', 'seasonJobNotes', job);
 
     const pending = el('section', 'seasonPending', doc.body, { hidden: true });
-    for (const id of ['seasonPendingTitle', 'seasonPendingDetail', 'seasonPendingError']) el('p', id, pending);
-    for (const id of ['seasonPendingRestart', 'seasonPendingCancel']) el('button', id, pending);
+    for (const id of ['seasonPendingTitle', 'seasonPendingDetail', 'seasonPendingArchived', 'seasonPendingError']) el('p', id, pending);
+    for (const id of ['seasonPendingArchive', 'seasonPendingRestart', 'seasonPendingCancel']) el('button', id, pending);
+    el('span', 'seasonPendingArchiveLabel', doc.getElementById('seasonPendingArchive'));
 
     const overlay = el('div', 'seasonEndOverlay');
     for (const id of ['seasonEndTitle', 'seasonEndLoading', 'seasonEndError', 'seasonEndModsLabel']) el('p', id, overlay);
@@ -338,8 +339,8 @@ test('End season defaults to the next restart, and says when that is', async () 
     await run('refreshSeasonJob()');
     await run('openSeasonEnd()');
     assert.equal(doc.getElementById('seasonEndWhenRestart').checked, true, 'the next restart is the default');
-    assert.match(doc.getElementById('seasonEndWhenHint').textContent, /Nothing changes until then.*when\(2026-12-03T02:00:00Z\)/);
-    assert.match(doc.getElementById('seasonEndAckText').textContent, /At the next restart.*world, world_nether.*deleted.*A Stop does the same/);
+    assert.match(doc.getElementById('seasonEndWhenHint').textContent, /archived now, without a restart.*when\(2026-12-03T02:00:00Z\)/);
+    assert.match(doc.getElementById('seasonEndAckText').textContent, /published straight away.*At that restart.*world, world_nether.*deleted.*A Stop does the same/);
     assert.equal(doc.getElementById('seasonEndConfirm').textContent, 'End season at the next restart');
     doc.getElementById('seasonEndAck').checked = true;
     doc.getElementById('seasonEndNextTheme').value = 'Glacier';
@@ -352,6 +353,42 @@ test('End season defaults to the next restart, and says when that is', async () 
     assert.equal(doc.getElementById('seasonJob').hidden, true, 'no job runs');
     assert.equal(doc.getElementById('seasonPending').hidden, false, 'the queued end shows instead');
     assert.equal(doc.getElementById('seasonPendingTitle').textContent, 'Season 9 ends at the next restart');
+});
+
+test('queueing the end archives the world straight away when the server allows it', async () => {
+    const archiving = { kind: 'archive', season: 9, state: 'running', stage_label: 'Zipping the world and mods', stages: ['Check', 'Save', 'Zip'], stage_index: 2, percent: 40 };
+    const { doc, run } = setup((url, init) => {
+        if (url.endsWith('/current')) return json(plan());
+        if (init.method === 'POST') return json({ pending: { request: JSON.parse(init.body), queued_by: 'bako', queued_at: '2026-12-02T15:00:00Z' }, job: archiving, archive_skipped: null });
+        return json({ job: archiving, pending: null });
+    });
+    await run('openSeasonEnd()');
+    doc.getElementById('seasonEndAck').checked = true;
+    doc.getElementById('seasonEndNextTheme').value = 'Glacier';
+    run('updateSeasonConfirm()');
+    await run('confirmSeasonEnd()');
+    assert.equal(doc.getElementById('seasonPending').hidden, false);
+    assert.equal(doc.getElementById('seasonJob').hidden, false, 'the archive runs');
+    assert.equal(doc.getElementById('seasonJobTitle').textContent, 'Archiving season 9: Zipping the world and mods…');
+    run(`renderSeasonJob(${JSON.stringify(Object.assign({}, archiving, { state: 'done' }))})`);
+    assert.equal(doc.getElementById('seasonJobTitle').textContent, 'Season 9 is archived');
+});
+
+test('when the world can\'t be archived yet, queueing says why', async () => {
+    const { doc, run } = setup((url, init) => {
+        if (url.endsWith('/current')) return json(plan());
+        if (init.method === 'POST') return json({ pending: { request: JSON.parse(init.body), queued_by: 'bako', queued_at: '2026-12-02T15:00:00Z' }, job: null, archive_skipped: 'RCON isn\'t configured' });
+        return json({ job: null, pending: null });
+    });
+    await run('openSeasonEnd()');
+    doc.getElementById('seasonEndAck').checked = true;
+    doc.getElementById('seasonEndNextTheme').value = 'Glacier';
+    run('updateSeasonConfirm()');
+    await run('confirmSeasonEnd()');
+    assert.equal(doc.getElementById('seasonJob').hidden, true);
+    assert.equal(doc.getElementById('seasonPendingError').textContent, 'RCON isn\'t configured');
+    assert.equal(doc.getElementById('seasonPendingArchived').textContent, 'The world isn\'t archived yet.');
+    assert.equal(doc.getElementById('seasonPendingArchiveLabel').textContent, 'Archive now');
 });
 
 test('ending now stops the server straight away', async () => {
@@ -416,6 +453,35 @@ test('a queued end shows what happens and when, and can be run now or removed', 
     assert.equal(post.init.headers['X-RD-Panel'], '1');
     assert.equal(box.hidden, true);
     assert.equal(doc.getElementById('seasonJob').hidden, false, 'the restart is the job');
+});
+
+test('a queued end can be archived now, and says when it was', async () => {
+    let status = { job: null, pending: queued(), next_restart: null };
+    const { doc, sent, run } = setup((url, init) => {
+        if (init.method === 'POST') return json({ kind: 'archive', season: 9, state: 'running', stage_label: 'Checking', stages: ['Check'], stage_index: 0, percent: 1 }, 202);
+        return json(status);
+    });
+    await run('refreshSeasonJob()');
+    assert.equal(doc.getElementById('seasonPendingArchived').textContent, 'The world isn\'t archived yet.');
+    await run('archivePendingSeason()');
+    const post = sent.find(s => s.init.method === 'POST');
+    assert.equal(post.url, '/api/admin/season/pending/archive');
+    assert.equal(post.init.headers['X-RD-Panel'], '1');
+    assert.equal(doc.getElementById('seasonJobTitle').textContent, 'Archiving season 9: Checking…');
+
+    status = { job: null, pending: queued({ archived: { at: '2026-12-03T18:25:00Z', by: 'bako', size: 1234 } }), next_restart: null };
+    await run('refreshSeasonJob()');
+    assert.match(doc.getElementById('seasonPendingArchived').textContent,
+        /archived when\(2026-12-03T18:25:00Z\) by bako \(1234 B\).*replaces it with the final world/);
+    assert.equal(doc.getElementById('seasonPendingArchiveLabel').textContent, 'Archive again');
+});
+
+test('removing a queued end that was archived early says the archive goes too', async () => {
+    const { run, ctx } = setup((url, init) => init.method === 'DELETE' ? json({ pending: null })
+        : json({ job: null, pending: queued({ archived: { at: '2026-12-03T18:25:00Z', by: 'bako', size: 1 } }), next_restart: null }));
+    await run('refreshSeasonJob()');
+    await run('cancelPendingSeason()');
+    assert.match(ctx.asked[0].body, /early archive's download and record/);
 });
 
 test('a queued end can be removed', async () => {
