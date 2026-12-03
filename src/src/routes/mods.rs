@@ -6,6 +6,11 @@
 //!   (`mods.upload`), and staff's say on which mods players need. Viewing
 //!   needs `mods.upload` or `season.end`, since End season shows what it will
 //!   install. See `season::next_mods`.
+//! * Client-only mods (`season::client_only`): uploaded to
+//!   `/api/admin/mods/staged/client` -- under `staged/` only so it shares
+//!   nginx's large-upload location -- and removed at `/api/admin/mods/client/
+//!   {file}`. They apply straight away, so a queued season end doesn't freeze
+//!   them.
 //!
 //! Every change is accepted only from the panel's own pages and recorded in
 //! the console audit log first, refusals included. Uploading a jar also needs
@@ -23,6 +28,7 @@ use crate::error::AppError;
 use crate::middleware::permission::{Principal, Require};
 use crate::routes::console::{audit_or_refuse, require_panel_header};
 use crate::season::client_mods::{self, open_regular};
+use crate::season::client_only::{self, ClientOnly};
 use crate::season::mods::Side;
 use crate::season::next_mods::{self, base_name, check_jar_name, Kind as JarKind, Staging, LOCK};
 use crate::season::{end, pending};
@@ -133,9 +139,9 @@ async fn public_bundle(req: HttpRequest, state: web::Data<AppState>) -> Result<H
 
 async fn overview_json(state: &AppState, can_change: bool) -> Result<serde_json::Value, AppError> {
     let cfg = state.config.clone();
-    let (overview, sides) = blocking(move || {
+    let (overview, sides, client_only) = blocking(move || {
         let overview = Staging::new(&cfg).overview(&cfg);
-        (overview, client_mods::current(&cfg))
+        (overview, client_mods::current(&cfg), ClientOnly::new(&cfg).list(&cfg))
     })
     .await?;
     let (current, staged) = overview?;
@@ -148,9 +154,14 @@ async fn overview_json(state: &AppState, can_change: bool) -> Result<serde_json:
         "staged": staged,
         "sides": sides,
         "sides_error": sides_error,
+        "client_only": client_only,
         "frozen": frozen(state),
         "can_change": can_change,
-        "limits": { "max_jar_bytes": next_mods::MAX_JAR_BYTES, "max_staged": next_mods::MAX_STAGED },
+        "limits": {
+            "max_jar_bytes": next_mods::MAX_JAR_BYTES,
+            "max_staged": next_mods::MAX_STAGED,
+            "max_client_only": client_only::MAX_CLIENT_ONLY,
+        },
     }))
 }
 
@@ -163,20 +174,12 @@ async fn overview(state: web::Data<AppState>, actor: Principal) -> Result<HttpRe
     Ok(HttpResponse::Ok().json(overview_json(&state, actor.has(Permission::ModsUpload)).await?))
 }
 
-/// POST /api/admin/mods/staged/{mods|plugins} -- stage one jar for the next
-/// season. Multipart: `password` (the account's own), then `file`.
-async fn upload(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    actor: Require<perm::ModsUpload>,
-    path: web::Path<String>,
-    mut payload: actix_multipart::Multipart,
-) -> Result<HttpResponse, AppError> {
-    panel_only(&req)?;
-    let kind = kind_of(&path)?;
-    if let Some(why) = frozen(&state) {
-        return Err(AppError::Conflict(why));
-    }
+/// Read an upload's multipart body: `password` (the account's own), then
+/// `file`, received into the staging area's incoming folder.
+async fn receive_upload(
+    state: &AppState,
+    payload: &mut actix_multipart::Multipart,
+) -> Result<(Option<String>, String, next_mods::Incoming), AppError> {
     let staging = Staging::new(&state.config);
     let mut password: Option<String> = None;
     let mut received: Option<(String, next_mods::Incoming)> = None;
@@ -240,16 +243,43 @@ async fn upload(
         }
     }
     let (file, incoming) = received.ok_or_else(|| AppError::BadRequest("No jar was sent".to_string()))?;
+    Ok((password, file, incoming))
+}
+
+/// The account's own password, checked again for an upload.
+async fn confirm_password(state: &AppState, actor: &Principal, password: Option<&str>) -> Result<(), AppError> {
+    let (hash,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
+        .bind(&actor.id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("Unknown account".to_string()))?;
+    crate::routes::oauth_google::confirm_password(&hash, password)
+}
+
+/// POST /api/admin/mods/staged/{mods|plugins|client} -- stage one jar for
+/// the next season, or (`client`) add a client-only mod for players now.
+/// Multipart: `password` (the account's own), then `file`.
+async fn upload(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    actor: Require<perm::ModsUpload>,
+    path: web::Path<String>,
+    mut payload: actix_multipart::Multipart,
+) -> Result<HttpResponse, AppError> {
+    panel_only(&req)?;
+    if path.as_str() == "client" {
+        return upload_client_only(&state, &actor, &mut payload).await;
+    }
+    let kind = kind_of(&path)?;
+    if let Some(why) = frozen(&state) {
+        return Err(AppError::Conflict(why));
+    }
+    let (password, file, incoming) = receive_upload(&state, &mut payload).await?;
     let shown = format!("{}/{file}", kind.as_str());
     let record = audit_or_refuse(&state, &actor, Kind::Mods, &format!("upload {shown}"), Some(&shown)).await?;
 
     let result: Result<next_mods::Upload, AppError> = async {
-        let (hash,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
-            .bind(&actor.id)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| AppError::Unauthorized("Unknown account".to_string()))?;
-        crate::routes::oauth_google::confirm_password(&hash, password.as_deref())?;
+        confirm_password(&state, &actor, password.as_deref()).await?;
         let _staging = LOCK.lock().await;
         if let Some(why) = frozen(&state) {
             return Err(AppError::Conflict(why));
@@ -271,6 +301,62 @@ async fn upload(
         "uploaded": staged,
         "overview": overview_json(&state, true).await?,
     })))
+}
+
+/// A client-only mod: on the download page as soon as it is added.
+async fn upload_client_only(
+    state: &web::Data<AppState>,
+    actor: &Principal,
+    payload: &mut actix_multipart::Multipart,
+) -> Result<HttpResponse, AppError> {
+    let (password, file, incoming) = receive_upload(state, payload).await?;
+    let shown = format!("client/{file}");
+    let record = audit_or_refuse(state, actor, Kind::Mods, &format!("add client-only mod {file}"), Some(&shown)).await?;
+    let result: Result<client_only::Added, AppError> = async {
+        confirm_password(state, actor, password.as_deref()).await?;
+        let _client = client_only::LOCK.lock().await;
+        let cfg = state.config.clone();
+        let file = file.clone();
+        Ok(blocking(move || ClientOnly::new(&cfg).add(&cfg, incoming, &file)).await??)
+    }
+    .await;
+    let (outcome, detail) = match &result {
+        Ok(added) => (Outcome::Ok, format!("{} bytes, sha256 {}", added.jar.size, added.sha256)),
+        Err(e) => (Outcome::Failed, e.to_string()),
+    };
+    audit::finish(&state.pool, &state.console.audit, record, outcome, Some(&detail)).await;
+    let added = result?;
+    log::info!("mods: {} added client-only mod {file} (sha256 {})", actor.username, added.sha256);
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "uploaded": added,
+        "overview": overview_json(state, true).await?,
+    })))
+}
+
+/// DELETE /api/admin/mods/client/{file} -- take a client-only mod off the
+/// download page.
+async fn remove_client_only(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    actor: Require<perm::ModsUpload>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, AppError> {
+    panel_only(&req)?;
+    let file = path.into_inner();
+    check_jar_name(&file)?;
+    let shown = format!("client/{file}");
+    let record = audit_or_refuse(&state, &actor, Kind::Mods, &format!("remove client-only mod {file}"), Some(&shown)).await?;
+    let result: Result<(), AppError> = async {
+        let _client = client_only::LOCK.lock().await;
+        let cfg = state.config.clone();
+        Ok(blocking(move || ClientOnly::new(&cfg).remove(&file)).await??)
+    }
+    .await;
+    let detail = result.as_ref().err().map(|e| e.to_string());
+    let outcome = if result.is_ok() { Outcome::Ok } else { Outcome::Failed };
+    audit::finish(&state.pool, &state.console.audit, record, outcome, detail.as_deref()).await;
+    result?;
+    Ok(HttpResponse::Ok().json(overview_json(&state, true).await?))
 }
 
 /// Run one change to the staging area under the lock, recorded in the audit
@@ -402,6 +488,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("", web::get().to(overview))
             .route("/staged/{kind}", web::post().to(upload))
             .route("/staged/{kind}/{file}", web::delete().to(unstage))
+            .route("/client/{file}", web::delete().to(remove_client_only))
             .route("/removals", web::put().to(set_removal))
             .route("/sides", web::put().to(set_side)),
     );

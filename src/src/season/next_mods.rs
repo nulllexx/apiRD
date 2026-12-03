@@ -285,6 +285,16 @@ impl Incoming {
     pub fn size(&self) -> u64 {
         self.size
     }
+
+    /// Finish receiving: the file flushed to disk, with its SHA-256 and size.
+    /// It stays where it is, and is removed when this is dropped.
+    pub fn seal(&mut self) -> Result<(PathBuf, String, u64), StageError> {
+        if let Some(f) = self.file.take() {
+            f.sync_all().map_err(io_err("receiving the upload"))?;
+        }
+        let sha256 = hex(&std::mem::take(&mut self.hash).finalize());
+        Ok((self.path.clone(), sha256, self.size))
+    }
 }
 
 impl Drop for Incoming {
@@ -383,10 +393,7 @@ impl Staging {
         if incoming.size == 0 {
             return Err(StageError::Invalid(format!("{file} is empty")));
         }
-        if let Some(f) = incoming.file.take() {
-            f.sync_all().map_err(io_err("receiving the upload"))?;
-        }
-        let sha256 = hex(&std::mem::take(&mut incoming.hash).finalize());
+        let (_, sha256, _) = incoming.seal()?;
 
         let meta = inspect_jar(&incoming.path).map_err(|e| StageError::Invalid(format!("{file} {e}")))?;
         let (name, version, ids, plugin) = match kind {

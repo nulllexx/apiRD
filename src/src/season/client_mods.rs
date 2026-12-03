@@ -10,10 +10,13 @@
 //!    requires on the client (`side = "BOTH"` or `"CLIENT"`), unless staff
 //!    said otherwise about that one.
 //!
+//! Client-only mods (`super::client_only`), which the server never runs, are
+//! added to the list as they are: players always need them.
+//!
 //! The website gets only what it shows: names, versions, sizes, and download
 //! links built here from the file name. Jars are served from the server's
-//! `mods/` folder directly, and only if they are on the list, so the download
-//! route cannot be pointed at any other file.
+//! `mods/` folder or the client-only folder directly, and only if they are on
+//! the list, so the download route cannot be pointed at any other file.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -177,6 +180,8 @@ pub struct PublicMod {
     pub file: String,
     pub size: u64,
     pub url: String,
+    /// Players need it, but the server doesn't run it.
+    pub client_only: bool,
 }
 
 /// What the download page shows.
@@ -194,18 +199,45 @@ pub struct PublicList {
     pub left_out: usize,
 }
 
+/// Every jar players need: `(name, version, file, size, client_only, path)`.
+/// The server's first; a client-only jar with the same file name as one of
+/// them is left out, so a name always means one file.
+type Needed = (String, String, String, u64, bool, PathBuf);
+
+fn needed(cfg: &AppConfig) -> Result<(Vec<Needed>, usize), String> {
+    let all = current(cfg)?;
+    let (server, left_out): (Vec<ClientMod>, Vec<ClientMod>) = all.into_iter().partition(|m| m.side == Side::Required);
+    let mods_dir = Path::new(&cfg.mods_dir);
+    let mut out: Vec<Needed> = server
+        .into_iter()
+        .map(|m| {
+            let path = mods_dir.join(&m.file);
+            (m.name, m.version, m.file, m.size, false, path)
+        })
+        .collect();
+    let client = super::client_only::ClientOnly::new(cfg);
+    for m in client.mods(cfg) {
+        if out.iter().any(|n| n.2 == m.file) {
+            continue;
+        }
+        let path = client.dir().join(&m.file);
+        out.push((m.name, m.version, m.file, m.size, true, path));
+    }
+    Ok((out, left_out.len()))
+}
+
 pub fn public_list(cfg: &AppConfig) -> Result<PublicList, String> {
     let info = super::end::read_season_info(&cfg.season_info_path).ok();
-    let all = current(cfg)?;
-    let (needed, left_out): (Vec<ClientMod>, Vec<ClientMod>) = all.into_iter().partition(|m| m.side == Side::Required);
+    let (needed, left_out) = needed(cfg)?;
     let mods: Vec<PublicMod> = needed
         .into_iter()
-        .map(|m| PublicMod {
-            url: format!("{FILES_URL}/{}", urlencoding::encode(&m.file)),
-            name: m.name,
-            version: m.version,
-            file: m.file,
-            size: m.size,
+        .map(|(name, version, file, size, client_only, _)| PublicMod {
+            url: format!("{FILES_URL}/{}", urlencoding::encode(&file)),
+            name,
+            version,
+            file,
+            size,
+            client_only,
         })
         .collect();
     Ok(PublicList {
@@ -216,7 +248,7 @@ pub fn public_list(cfg: &AppConfig) -> Result<PublicList, String> {
             .map(|version| Loader { name: "NeoForge", version }),
         total_bytes: mods.iter().map(|m| m.size).sum(),
         bundle_url: (!mods.is_empty()).then(|| BUNDLE_URL.to_string()),
-        left_out: left_out.len(),
+        left_out,
         mods,
     })
 }
@@ -224,8 +256,7 @@ pub fn public_list(cfg: &AppConfig) -> Result<PublicList, String> {
 /// The jar for `file`, if players need it. Anything else -- a server-only mod,
 /// a name with a path in it, a file that isn't a jar -- is `None`.
 pub fn required_file(cfg: &AppConfig, file: &str) -> Result<Option<PathBuf>, String> {
-    let listed = current(cfg)?.into_iter().any(|m| m.side == Side::Required && m.file == file);
-    Ok(listed.then(|| Path::new(&cfg.mods_dir).join(file)))
+    Ok(needed(cfg)?.0.into_iter().find(|n| n.2 == file).map(|n| n.5))
 }
 
 /// Open a file for serving without following a final symlink, and only if
@@ -248,15 +279,24 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
 /// The zip of every mod players need, built once for each set of jars and
 /// kept in `MOD_BUNDLE_DIR` until the set changes. Returns its path.
 pub fn bundle(cfg: &AppConfig) -> Result<PathBuf, String> {
-    let needed: Vec<String> = current(cfg)?.into_iter().filter(|m| m.side == Side::Required).map(|m| m.file).collect();
+    let (needed, _) = needed(cfg)?;
     if needed.is_empty() {
         return Err("No mods are needed this season".to_string());
     }
-    let dir = Path::new(&cfg.mods_dir);
-    let jars: Vec<(String, u64, u128)> = jar_files(dir).into_iter().filter(|(f, _, _)| needed.contains(f)).collect();
+    // As on disk now: (name in the zip, path, size, modified).
+    let mut jars: Vec<(String, PathBuf, u64, u128)> = Vec::new();
+    for dir in [PathBuf::from(&cfg.mods_dir), super::client_only::ClientOnly::new(cfg).dir().to_path_buf()] {
+        for (f, size, modified) in jar_files(&dir) {
+            let path = dir.join(&f);
+            if needed.iter().any(|n| n.2 == f && n.5 == path) {
+                jars.push((f, path, size, modified));
+            }
+        }
+    }
+    jars.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = Sha256::new();
-    for (f, s, m) in &jars {
-        hash.update(format!("{f}:{s}:{m}\n"));
+    for (f, p, s, m) in &jars {
+        hash.update(format!("{}:{f}:{s}:{m}\n", p.display()));
     }
     let key: String = hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
     let out_dir = PathBuf::from(&cfg.mod_bundle_dir);
@@ -273,7 +313,7 @@ pub fn bundle(cfg: &AppConfig) -> Result<PathBuf, String> {
     }
     fs::create_dir_all(&out_dir).map_err(|e| format!("The download folder can't be created ({e})"))?;
     let tmp = out_dir.join(format!(".mods-{key}.{}.partial", uuid::Uuid::new_v4().simple()));
-    let built = write_bundle(dir, &jars, &tmp).and_then(|_| fs::rename(&tmp, &target));
+    let built = write_bundle(&jars, &tmp).and_then(|_| fs::rename(&tmp, &target));
     if let Err(e) = built {
         let _ = fs::remove_file(&tmp);
         return Err(format!("The mods zip couldn't be built ({e})"));
@@ -291,14 +331,14 @@ pub fn bundle(cfg: &AppConfig) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn write_bundle(dir: &Path, jars: &[(String, u64, u128)], tmp: &Path) -> io::Result<()> {
+fn write_bundle(jars: &[(String, PathBuf, u64, u128)], tmp: &Path) -> io::Result<()> {
     use zip::write::SimpleFileOptions;
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     let mut zip = zip::ZipWriter::new(BufWriter::new(options.open(tmp)?));
     let mut buffer = vec![0u8; 1024 * 1024];
-    for (file, size, _) in jars {
-        let mut jar = open_regular(&dir.join(file))?;
+    for (file, path, size, _) in jars {
+        let mut jar = open_regular(path)?;
         // Jars are zips already: compressing them again gains nothing.
         let opts = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
@@ -361,6 +401,7 @@ mod tests {
                 "SEASON_INFO_PATH" => p("server/plugins/ServerSideUtils/season.json"),
                 "MOD_SIDES_PATH" => p("data/mod-sides.json"),
                 "MOD_BUNDLE_DIR" => p("data/bundles"),
+                "CLIENT_MODS_DIR" => p("data/client-mods"),
                 _ => None,
             }
         })
@@ -430,6 +471,39 @@ mod tests {
             assert!(required_file(&cfg, "link.jar").unwrap().is_none(), "symlinks aren't mods");
             assert!(open_regular(&s.0.join("server/mods/link.jar")).is_err());
         }
+    }
+
+    #[test]
+    fn client_only_jars_are_listed_served_and_bundled_after_the_servers() {
+        let (s, cfg) = scratch();
+        let client = s.0.join("data/client-mods");
+        fs::create_dir_all(&client).unwrap();
+        jar(&client, "minimap-2.0.jar", &[("META-INF/neoforge.mods.toml", &toml("minimap", ""))]);
+        // Same name as a server jar: the server's wins, so a name means one file.
+        jar(&client, "spark-1.0.jar", &[("META-INF/neoforge.mods.toml", &toml("sparkclient", ""))]);
+
+        let list = public_list(&cfg).unwrap();
+        let files: Vec<(&str, bool)> = list.mods.iter().map(|m| (m.file.as_str(), m.client_only)).collect();
+        assert_eq!(
+            files,
+            [("create-6.0.6.jar", false), ("ponderlib-1.0.jar", false), ("spark-1.0.jar", false), ("minimap-2.0.jar", true)]
+        );
+        assert_eq!(list.left_out, 1, "client-only jars aren't counted as left out");
+        assert_eq!(required_file(&cfg, "minimap-2.0.jar").unwrap(), Some(client.join("minimap-2.0.jar")));
+        assert_eq!(required_file(&cfg, "spark-1.0.jar").unwrap(), Some(s.0.join("server/mods/spark-1.0.jar")));
+
+        let built = bundle(&cfg).unwrap();
+        let mut zip = zip::ZipArchive::new(fs::File::open(&built).unwrap()).unwrap();
+        let mut names: Vec<String> = zip.file_names().map(str::to_string).collect();
+        names.sort();
+        assert_eq!(names, ["create-6.0.6.jar", "minimap-2.0.jar", "ponderlib-1.0.jar", "spark-1.0.jar"]);
+        let mut spark = Vec::new();
+        zip.by_name("spark-1.0.jar").unwrap().read_to_end(&mut spark).unwrap();
+        assert_eq!(spark, fs::read(s.0.join("server/mods/spark-1.0.jar")).unwrap(), "the server's spark, not the client folder's");
+
+        fs::remove_file(client.join("minimap-2.0.jar")).unwrap();
+        assert_ne!(bundle(&cfg).unwrap(), built, "rebuilt when a client-only jar goes");
+        assert!(required_file(&cfg, "minimap-2.0.jar").unwrap().is_none());
     }
 
     #[test]

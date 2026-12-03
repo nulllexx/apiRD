@@ -2929,6 +2929,157 @@ async fn the_next_seasons_mods_are_staged_then_installed_by_the_season_end() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Client-only mods: uploaded with `mods.upload` and the password, listed for
+/// players straight away (even while a season end is queued), served and
+/// bundled with the server's mods, never put in the server's mods folder, and
+/// removed again.
+#[actix_web::test]
+async fn client_only_mods_are_listed_for_players_straight_away() {
+    let Some(pool) = shared_pool().await else {
+        eprintln!("skipping client_only_mods_are_listed_for_players_straight_away: TEST_DATABASE_URL not set");
+        return;
+    };
+    let _serialized = DB_TEST_LOCK.lock().await;
+
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query(r"DELETE FROM users WHERE username LIKE 'clienttest\_%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM roles WHERE name LIKE 'clienttest-%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM console_audit WHERE username LIKE 'clienttest\_%'").execute(&pool).await.unwrap();
+    };
+    clean(pool.clone()).await;
+    let password_hash = bcrypt::hash("correct horse", 4).unwrap();
+    for (id, username, role, permission) in [
+        ("clienttest-uploader-id", "clienttest_uploader", "clienttest-uploader", "mods.upload"),
+        ("clienttest-ender-id", "clienttest_ender", "clienttest-ender", "season.end"),
+    ] {
+        sqlx::query("INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)")
+            .bind(id).bind(username).bind(&password_hash).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO roles (name, description, is_system) VALUES (?, '', FALSE)")
+            .bind(role).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO role_permissions (role_id, permission) SELECT id, ? FROM roles WHERE name = ?")
+            .bind(permission).bind(role).execute(&pool).await.unwrap();
+        grant_role(&pool, id, role).await;
+    }
+
+    let base = std::env::temp_dir().join(format!("apird-client-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for dir in ["server/mods", "server/plugins/ServerSideUtils", "content", "data"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    std::fs::write(base.join("server/plugins/ServerSideUtils/season.json"), r#"{"season":9,"theme":"S8 reboot","minecraft":"1.21.1"}"#).unwrap();
+    let toml = |id: &str, name: &str| format!("[[mods]]\nmodId=\"{id}\"\ndisplayName=\"{name}\"\nversion=\"1.0.0\"\n");
+    std::fs::write(base.join("server/mods/create-6.0.6.jar"), jar_bytes(&[("META-INF/neoforge.mods.toml", &toml("create", "Create"))])).unwrap();
+
+    let mut state = test_state(pool.clone());
+    let path = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    state.config.minecraft_server_dir = path("server");
+    state.config.mods_dir = path("server/mods");
+    state.config.plugins_dir = path("server/plugins");
+    state.config.season_info_path = path("server/plugins/ServerSideUtils/season.json");
+    state.config.seasons_path = path("content");
+    state.config.archives_dir = path("archives");
+    state.config.season_pending_path = path("data/season-end-pending.json");
+    state.config.mod_staging_dir = path("data/next-season-mods");
+    state.config.mod_sides_path = path("data/mod-sides.json");
+    state.config.mod_bundle_dir = path("data/mod-bundles");
+    state.config.client_mods_dir = path("data/client-mods");
+    let app = test::init_service(App::new().app_data(web::Data::new(state)).configure(configure_api)).await;
+
+    let uploader = session_cookie("clienttest_uploader", "clienttest-uploader-id");
+    let ender = session_cookie("clienttest_ender", "clienttest-ender-id");
+    let upload = |who: &actix_web::cookie::Cookie<'static>, kind: &str, password: &str, file: &str, bytes: &[u8], panel: bool| {
+        let (body, content_type) = jar_upload_body(password, file, bytes);
+        let mut req = test::TestRequest::post()
+            .uri(&format!("/api/admin/mods/staged/{kind}"))
+            .cookie(who.clone())
+            .insert_header(("content-type", content_type));
+        if panel {
+            req = req.insert_header(("x-rd-panel", "1"));
+        }
+        req.set_payload(body).to_request()
+    };
+    let remove = |file: &str| {
+        test::TestRequest::delete()
+            .uri(&format!("/api/admin/mods/client/{}", urlencoding::encode(file)))
+            .cookie(uploader.clone())
+            .insert_header(("x-rd-panel", "1"))
+            .to_request()
+    };
+    let public = || test::TestRequest::get().uri("/api/season/mods").to_request();
+
+    let file = "[1.21.1-neoforge]-Siege-Client-1.0.jar";
+    let siege = jar_bytes(&[("META-INF/neoforge.mods.toml", &toml("siegeclient", "Siege Client"))]);
+    assert_eq!(test::call_service(&app, upload(&ender, "client", "correct horse", file, &siege, true)).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(test::call_service(&app, upload(&uploader, "client", "correct horse", file, &siege, false)).await.status(), StatusCode::FORBIDDEN, "panel only");
+    assert_eq!(test::call_service(&app, upload(&uploader, "client", "wrong", file, &siege, true)).await.status(), StatusCode::UNAUTHORIZED);
+
+    // A season end queued: the next season's mods are frozen, these aren't.
+    std::fs::write(base.join("data/season-end-pending.json"), b"{}").unwrap();
+    let spark = jar_bytes(&[("META-INF/neoforge.mods.toml", &toml("spark", "spark"))]);
+    assert_eq!(test::call_service(&app, upload(&uploader, "mods", "correct horse", "spark.jar", &spark, true)).await.status(), StatusCode::CONFLICT);
+    let resp = test::call_service(&app, upload(&uploader, "client", "correct horse", file, &siege, true)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["uploaded"]["name"], "Siege Client");
+    assert_eq!(body["overview"]["client_only"][0]["file"], file);
+    std::fs::remove_file(base.join("data/season-end-pending.json")).unwrap();
+    assert!(base.join("data/client-mods").join(file).is_file());
+    assert!(!base.join("server/mods").join(file).exists(), "never in the server's mods folder");
+
+    // On the public list, served, and in the bundle.
+    let list: serde_json::Value = test::read_body_json(test::call_service(&app, public()).await).await;
+    let listed: Vec<(String, bool)> = list["mods"].as_array().unwrap().iter()
+        .map(|m| (m["file"].as_str().unwrap().to_string(), m["client_only"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(listed, [("create-6.0.6.jar".to_string(), false), (file.to_string(), true)]);
+    assert_eq!(list["mods"][1]["url"], format!("/api/season/mods/files/{}", urlencoding::encode(file)));
+    let resp = test::call_service(&app, test::TestRequest::get().uri(list["mods"][1]["url"].as_str().unwrap()).to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(test::read_body(resp).await.to_vec(), siege);
+    let resp = test::call_service(&app, test::TestRequest::get().uri("/api/season/mods/bundle.zip").to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(test::read_body(resp).await.to_vec())).unwrap();
+    let mut names: Vec<String> = zip.file_names().map(str::to_string).collect();
+    names.sort();
+    assert_eq!(names, [file.to_string(), "create-6.0.6.jar".to_string()]);
+
+    // Refused: the same jar or mod again, a mod the server runs, a plugin, not a jar.
+    let again = jar_bytes(&[("META-INF/neoforge.mods.toml", &toml("siegeclient", "Siege Client"))]);
+    assert_eq!(test::call_service(&app, upload(&uploader, "client", "correct horse", file, &again, true)).await.status(), StatusCode::CONFLICT);
+    assert_eq!(test::call_service(&app, upload(&uploader, "client", "correct horse", "siege-2.jar", &again, true)).await.status(), StatusCode::CONFLICT);
+    let create = jar_bytes(&[("META-INF/neoforge.mods.toml", &toml("create", "Create"))]);
+    let resp = test::call_service(&app, upload(&uploader, "client", "correct horse", "create-client.jar", &create, true)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert!(body["error"].as_str().unwrap_or_default().contains("Required"), "{body}");
+    let plugin = jar_bytes(&[("plugin.yml", "name: X\nversion: 1\nmain: a.B\n")]);
+    assert_eq!(test::call_service(&app, upload(&uploader, "client", "correct horse", "x.jar", &plugin, true)).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(test::call_service(&app, upload(&uploader, "client", "correct horse", "junk.jar", b"not a zip", true)).await.status(), StatusCode::BAD_REQUEST);
+    let leftovers: Vec<String> = std::fs::read_dir(base.join("data/client-mods")).unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(leftovers, [file.to_string()], "nothing refused was kept");
+
+    // Removed.
+    assert_eq!(test::call_service(&app, remove(file)).await.status(), StatusCode::OK);
+    assert_eq!(test::call_service(&app, remove(file)).await.status(), StatusCode::CONFLICT);
+    let list: serde_json::Value = test::read_body_json(test::call_service(&app, public()).await).await;
+    assert_eq!(list["mods"].as_array().unwrap().len(), 1);
+    let resp = test::call_service(&app, test::TestRequest::get().uri(&format!("/api/season/mods/files/{}", urlencoding::encode(file))).to_request()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let audited: Vec<(String, String)> = sqlx::query_as(
+        "SELECT command, outcome FROM console_audit WHERE username = 'clienttest_uploader' AND command LIKE '%client-only%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(audited.contains(&(format!("add client-only mod {file}"), "ok".to_string())), "{audited:?}");
+    assert!(audited.contains(&(format!("remove client-only mod {file}"), "ok".to_string())), "{audited:?}");
+
+    clean(pool).await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A stand-in for the mc-control sidecar: answers every command queued in
 /// `control`, keeps the status file in step, and records the order.
 fn fake_sidecar(control: std::path::PathBuf) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {

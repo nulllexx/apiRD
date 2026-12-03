@@ -1055,9 +1055,13 @@
         #seasonModsChanges li { margin: 3px 0; color: var(--text) !important; }
         #seasonModsChanges .mod-meta { color: var(--text-muted) !important; }
         #seasonModsNotes li { color: var(--warn) !important; }
-        #seasonModsChanges button, #seasonModsTable button { margin: 0 0 0 6px; padding: 2px 8px; font-size: 0.78rem; }
-        #seasonModsCurrentBox { margin: 0 0 12px; font-size: 0.85rem; }
-        #seasonModsCurrentBox summary { cursor: pointer; color: var(--accent) !important; }
+        #seasonModsChanges button, #seasonModsTable button, #seasonClientModsList button { margin: 0 0 0 6px; padding: 2px 8px; font-size: 0.78rem; }
+        #seasonModsCurrentBox, #seasonClientModsBox { margin: 0 0 12px; font-size: 0.85rem; }
+        #seasonModsCurrentBox summary, #seasonClientModsBox summary { cursor: pointer; color: var(--accent) !important; }
+        #seasonClientModsList { margin: 6px 0 10px; padding-left: 18px; }
+        #seasonClientModsList li { margin: 3px 0; color: var(--text) !important; }
+        #seasonClientModsList .mod-meta { color: var(--text-muted) !important; }
+        #seasonClientModsUploadButton:disabled { opacity: 0.5; cursor: not-allowed; }
         #seasonModsTableWrap {
             max-height: 280px;
             overflow: auto;
@@ -3323,6 +3327,30 @@
                             <thead><tr><th>Jar</th><th>Players</th><th>Next season</th></tr></thead>
                             <tbody></tbody>
                         </table>
+                    </div>
+                </details>
+                <!-- Client-only mods: players need them, the server must not run
+                     them. Kept outside the server and listed on /mods straight
+                     away; a queued season end doesn't freeze them. -->
+                <details id="seasonClientModsBox">
+                    <summary id="seasonClientModsLabel"></summary>
+                    <small class="season-end-hint">
+                        Mods players need that the server must not run, such as a mod's separate client jar. They are
+                        kept outside the server and listed on the website's mod page straight away, not at the season end.
+                        A mod the server already runs can't be added here: set it to Required in the list above instead.
+                    </small>
+                    <ul id="seasonClientModsList"></ul>
+                    <div id="seasonClientModsUpload" hidden>
+                        <div class="form-group">
+                            <label for="seasonClientModsFile">Client-only mod jars</label>
+                            <input type="file" id="seasonClientModsFile" class="form-control" accept=".jar" multiple>
+                        </div>
+                        <div class="form-group">
+                            <label for="seasonClientModsPassword">Your password</label>
+                            <input type="password" id="seasonClientModsPassword" class="form-control" autocomplete="current-password">
+                        </div>
+                        <button type="button" id="seasonClientModsUploadButton">Add for players</button>
+                        <p id="seasonClientModsStatus" class="season-end-hint" aria-live="polite"></p>
                     </div>
                 </details>
                 <div id="seasonModsUpload" hidden>
@@ -8600,8 +8628,10 @@
         if (section) section.hidden = !(canAccess('mods.upload') || canAccess('season.end'));
         const status = byId('seasonModsStatus');
         if (status) status.textContent = '';
-        const password = byId('seasonModsPassword');
-        if (password) password.value = '';
+        for (const id of ['seasonModsPassword', 'seasonClientModsPassword']) {
+            if (byId(id)) byId(id).value = '';
+        }
+        if (byId('seasonClientModsStatus')) byId('seasonClientModsStatus').textContent = '';
         showError(byId('seasonModsError'), '');
     }
 
@@ -8771,7 +8801,49 @@
             tr.appendChild(next);
             body.appendChild(tr);
         }
+        renderClientOnlyMods(state, canChange);
         updateSeasonConfirm();
+    }
+
+    /* Client-only mods: live as soon as they are added, so a queued season
+       end doesn't lock them. */
+    function renderClientOnlyMods(state, canChange) {
+        const list = byId('seasonClientModsList');
+        if (!list) return;
+        const jars = state.client_only || [];
+        byId('seasonClientModsLabel').textContent = `Client-only mods for players: ${jars.length}`;
+        byId('seasonClientModsUpload').hidden = !canChange;
+        list.textContent = '';
+        if (!jars.length) {
+            const li = document.createElement('li');
+            li.textContent = 'None: players download only the server mods they need.';
+            list.appendChild(li);
+        }
+        for (const jar of jars) {
+            const li = document.createElement('li');
+            li.appendChild(document.createTextNode(`${jar.name}${jar.version ? ' ' + jar.version : ''} `));
+            const meta = document.createElement('span');
+            meta.className = 'mod-meta';
+            meta.textContent = `(${jar.file}, ${formatBytes(jar.size)})`;
+            li.appendChild(meta);
+            if (canChange) {
+                li.appendChild(modsButton('Remove', `Take ${jar.file} off the mod page`, () => removeClientOnlyMod(jar)));
+            }
+            list.appendChild(li);
+        }
+    }
+
+    async function removeClientOnlyMod(jar) {
+        const ok = await ask({
+            title: `Remove ${jar.name}?`,
+            body: `${jar.file} comes off the website's mod page straight away, and the jar is deleted.`,
+            confirmLabel: 'Remove it',
+            danger: true
+        });
+        if (!ok) return;
+        return changeSeasonMods(() => seasonFetch(`${MODS_API}/client/${encodeURIComponent(jar.file)}`, {
+            method: 'DELETE', headers: { 'X-RD-Panel': '1' }
+        }));
     }
 
     /* Run one change; the server answers with the new overview. */
@@ -8800,13 +8872,14 @@
         return changeSeasonMods(() => seasonWrite(`${MODS_API}/sides`, 'PUT', { key, side: value === 'auto' ? null : value }));
     }
 
+    function pickJars(id, kind) {
+        return Array.from((byId(id) && byId(id).files) || []).map(file => ({ kind, file }));
+    }
+
     /* Every chosen jar, one request each, so one bad jar doesn't stop the rest. */
-    async function uploadSeasonMods() {
-        if (seasonModsBusy || !canAccess('mods.upload')) return;
-        const pick = (id, kind) => Array.from((byId(id) && byId(id).files) || []).map(file => ({ kind, file }));
-        const queue = [...pick('seasonModsFileMods', 'mods'), ...pick('seasonModsFilePlugins', 'plugins')];
+    async function sendJars(queue, { passwordId, buttonId, statusId, fileIds, done }) {
         const error = byId('seasonModsError');
-        const status = byId('seasonModsStatus');
+        const status = byId(statusId);
         if (!queue.length) {
             showError(error, 'Choose one or more .jar files first.');
             return;
@@ -8819,12 +8892,12 @@
             else return true;
             return false;
         });
-        const password = byId('seasonModsPassword').value;
+        const password = byId(passwordId).value;
         seasonModsBusy = true;
         showError(error, '');
         updateSeasonConfirm();
-        byId('seasonModsUploadButton').disabled = true;
-        let staged = 0;
+        byId(buttonId).disabled = true;
+        let sentOk = 0;
         for (let i = 0; i < ready.length; i++) {
             const { kind, file } = ready[i];
             status.textContent = `Uploading ${i + 1} of ${ready.length}: ${file.name}…`;
@@ -8835,7 +8908,7 @@
                 const result = await seasonFetch(`${MODS_API}/staged/${kind}`, {
                     method: 'POST', headers: { 'X-RD-Panel': '1' }, body: form
                 });
-                staged++;
+                sentOk++;
                 if (result && result.overview) seasonModsState = result.overview;
             } catch (err) {
                 failed.push(`${file.name}: ${err.message || 'refused'}`);
@@ -8847,13 +8920,36 @@
             }
         }
         seasonModsBusy = false;
-        byId('seasonModsUploadButton').disabled = false;
-        for (const id of ['seasonModsFileMods', 'seasonModsFilePlugins']) if (byId(id)) byId(id).value = '';
-        byId('seasonModsPassword').value = '';
-        status.textContent = staged ? `Staged ${staged} jar${staged === 1 ? '' : 's'} for the next season.` : '';
+        byId(buttonId).disabled = false;
+        for (const id of fileIds) if (byId(id)) byId(id).value = '';
+        byId(passwordId).value = '';
+        status.textContent = sentOk ? done(sentOk) : '';
         showError(error, failed.join('\n'));
         if (seasonModsState) renderSeasonMods(seasonModsState);
         await loadSeasonMods();
+    }
+
+    async function uploadSeasonMods() {
+        if (seasonModsBusy || !canAccess('mods.upload')) return;
+        return sendJars([...pickJars('seasonModsFileMods', 'mods'), ...pickJars('seasonModsFilePlugins', 'plugins')], {
+            passwordId: 'seasonModsPassword',
+            buttonId: 'seasonModsUploadButton',
+            statusId: 'seasonModsStatus',
+            fileIds: ['seasonModsFileMods', 'seasonModsFilePlugins'],
+            done: n => `Staged ${n} jar${n === 1 ? '' : 's'} for the next season.`
+        });
+    }
+
+    /* Client-only mods go to the same upload route, as kind `client`. */
+    async function uploadClientOnlyMods() {
+        if (seasonModsBusy || !canAccess('mods.upload')) return;
+        return sendJars(pickJars('seasonClientModsFile', 'client'), {
+            passwordId: 'seasonClientModsPassword',
+            buttonId: 'seasonClientModsUploadButton',
+            statusId: 'seasonClientModsStatus',
+            fileIds: ['seasonClientModsFile'],
+            done: n => `Added ${n} client-only jar${n === 1 ? '' : 's'} for players.`
+        });
     }
 
     /* Called each time the Archives view is shown. */
@@ -8899,6 +8995,8 @@
             if (endConfirm) endConfirm.addEventListener('click', confirmSeasonEnd);
             const modsUpload = byId('seasonModsUploadButton');
             if (modsUpload) modsUpload.addEventListener('click', uploadSeasonMods);
+            const clientUpload = byId('seasonClientModsUploadButton');
+            if (clientUpload) clientUpload.addEventListener('click', uploadClientOnlyMods);
             if (seasonEndOverlay) {
                 seasonEndOverlay.addEventListener('keydown', e => {
                     if (e.key === 'Escape') closeSeasonEnd();
