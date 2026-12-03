@@ -166,6 +166,7 @@ async fn console_routes_reject_anonymous_callers() {
     for (method, uri) in [
         ("GET", "/api/admin/season/current"),
         ("POST", "/api/admin/season/end"),
+        ("POST", "/api/admin/season/pending/archive"),
         ("GET", "/api/admin/season/end/status"),
         ("GET", "/api/admin/season/archives"),
         ("GET", "/api/admin/season/archives/9"),
@@ -2868,8 +2869,18 @@ async fn the_next_seasons_mods_are_staged_then_installed_by_the_season_end() {
     let spark = jar_bytes(&[("META-INF/neoforge.mods.toml", "[[mods]]\nmodId=\"spark\"\n")]);
     let resp = test::call_service(&app, upload(&uploader, "mods", "correct horse", "spark.jar", &spark, true)).await;
     assert_eq!(resp.status(), StatusCode::CONFLICT, "frozen while queued");
-    let resp = test::call_service(&app, test::TestRequest::delete().uri("/api/admin/season/pending").cookie(ender.clone()).insert_header(("x-rd-panel", "1")).to_request()).await;
+    // Queueing archived the world straight away (the server is stopped, so
+    // no RCON is needed); cancelling waits for that, then removes it.
+    let cancel = || test::TestRequest::delete().uri("/api/admin/season/pending").cookie(ender.clone()).insert_header(("x-rd-panel", "1")).to_request();
+    for _ in 0..100 {
+        if !api_rd::season::end::is_running() { break; }
+        actix_web::rt::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!api_rd::season::end::is_running(), "the early archive finished");
+    assert!(base.join("content/Season_9.zip").is_file(), "archived as soon as it was queued");
+    let resp = test::call_service(&app, cancel()).await;
     assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!base.join("content/Season_9.zip").exists(), "the early archive goes with the queued end");
 
     assert_eq!(test::call_service(&app, end(&version, false)).await.status(), StatusCode::ACCEPTED);
     let mut job = serde_json::Value::Null;
@@ -2990,7 +3001,7 @@ async fn the_end_season_job_runs_without_a_database() {
     let job = api_rd::season::end::begin(12, "tester", false).expect("no job running");
     assert!(api_rd::season::end::begin(12, "other", false).is_none(), "one job at a time");
     assert!(api_rd::season::end::is_running());
-    api_rd::season::end::run(state.clone(), job.clone(), request, "tester".into(), false).await;
+    api_rd::season::end::run(state.clone(), job.clone(), request, "tester".into(), false, false).await;
     sidecar.abort();
 
     let p = job.lock().unwrap().clone();
@@ -3047,7 +3058,7 @@ async fn the_end_season_job_runs_without_a_database() {
     }))
     .unwrap();
     let job = api_rd::season::end::begin(12, "tester", false).unwrap();
-    api_rd::season::end::run(state.clone(), job.clone(), again, "tester".into(), false).await;
+    api_rd::season::end::run(state.clone(), job.clone(), again, "tester".into(), false, false).await;
     let p = job.lock().unwrap().clone();
     assert_eq!(p.state, "failed");
     assert_eq!(seen.lock().unwrap().len(), 2, "no further stop or start");
@@ -3154,6 +3165,97 @@ async fn the_economy_is_switched_from_the_panel_by_economy_manage_only() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A season end queued for the next restart archives the world straight
+/// away, leaving the server alone; the restart then replaces that download
+/// with the final world and keeps what was edited in the record meanwhile.
+#[actix_web::test]
+async fn a_queued_season_end_archives_early_and_the_restart_replaces_it() {
+    use api_rd::season::{end, pending};
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
+    let base = std::env::temp_dir().join(format!("apird-season-early-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for dir in ["server/world/region", "server/mods", "server/plugins/ServerSideUtils", "content", "control", "data"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    std::fs::write(base.join("server/plugins/ServerSideUtils/season.json"), r#"{"season":14,"theme":"Desert","minecraft":"1.21.1"}"#).unwrap();
+    std::fs::write(base.join("server/server.properties"), "level-name=world\n").unwrap();
+    std::fs::write(base.join("server/world/level.dat"), b"level").unwrap();
+    std::fs::write(base.join("server/world/region/r.0.0.mca"), vec![5u8; 10_000]).unwrap();
+    // Stopped, so no RCON is needed to save first.
+    std::fs::write(base.join("control/status"), "stopped\n").unwrap();
+    let (sidecar, seen) = fake_sidecar(base.join("control"));
+
+    let mut state = lazy_state();
+    let path = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    state.config.minecraft_server_dir = path("server");
+    state.config.mods_dir = path("server/mods");
+    state.config.season_info_path = path("server/plugins/ServerSideUtils/season.json");
+    state.config.season_override_path = path("server/plugins/ServerSideUtils/season-override.json");
+    state.config.server_properties_path = path("server/server.properties");
+    state.config.seasons_path = path("content");
+    state.config.archives_dir = path("archives");
+    state.config.control_dir = path("control");
+    state.config.season_pending_path = path("data/season-end-pending.json");
+    let state = web::Data::new(state);
+
+    let request: end::EndRequest = serde_json::from_value(serde_json::json!({
+        "season": 14, "started": null, "ended": "2026-12-03", "additional_info": "GG",
+        "next_season": 15, "next_theme": "Tundra"
+    }))
+    .unwrap();
+    let queued = pending::Pending { request: request.clone(), queued_by: "ender".into(), queued_at: chrono::Utc::now(), archived: None };
+    pending::write(&state.config.season_pending_path, &queued).await.unwrap();
+
+    // Archived now: the download and record are out, the world is untouched.
+    let job = end::begin_archive(14, "ender").expect("no job running");
+    assert!(end::begin(14, "other", false).is_none(), "an archive and a season end never overlap");
+    assert!(end::archive_running() && end::is_running());
+    end::run_archive(state.clone(), job.clone(), request.clone(), "ender".into(), false).await;
+    let p = job.lock().unwrap().clone();
+    assert_eq!((p.state, p.kind), ("done", "archive"), "{:?} {:?}", p.error, p.notes);
+    assert!(!end::archive_running());
+    assert!(seen.lock().unwrap().is_empty(), "the server is left alone");
+    assert!(base.join("server/world/level.dat").is_file());
+    let early_size = std::fs::metadata(base.join("content/Season_14.zip")).unwrap().len();
+    let marked = pending::read(&state.config.season_pending_path).await.unwrap().unwrap();
+    assert_eq!(marked.archived.as_ref().map(|a| (a.by.as_str(), a.size)), Some(("ender", early_size)));
+
+    // Without the mark, a second early archive is refused.
+    let job = end::begin_archive(14, "ender").unwrap();
+    end::run_archive(state.clone(), job.clone(), request.clone(), "ender".into(), false).await;
+    assert_eq!(job.lock().unwrap().state, "failed");
+
+    // Play goes on, and someone fixes the record by hand.
+    std::fs::write(base.join("server/world/region/r.1.0.mca"), vec![6u8; 20_000]).unwrap();
+    let record_path = base.join("archives/Season_14.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(record["world"]["size"], early_size);
+    record["additional_info"] = serde_json::json!("GG, thanks for playing");
+    std::fs::write(&record_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+
+    // The restart takes it off the queue, then the final world replaces the
+    // early zip.
+    pending::clear(&state.config.season_pending_path).await.unwrap();
+    let job = end::begin(14, "ender", false).unwrap();
+    end::run(state.clone(), job.clone(), request, "restart".into(), false, true).await;
+    sidecar.abort();
+    let p = job.lock().unwrap().clone();
+    assert_eq!(p.state, "done", "{:?} {:?}", p.error, p.notes);
+    assert_eq!(*seen.lock().unwrap(), ["start"], "already stopped; started on the new world");
+    assert!(!base.join("server/world").exists());
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(base.join("content/Season_14.zip")).unwrap()).unwrap();
+    let mut names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["Season_14/world/level.dat", "Season_14/world/region/r.0.0.mca", "Season_14/world/region/r.1.0.mca"]);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(record["additional_info"], "GG, thanks for playing", "the edit survives");
+    assert_eq!((record["created_by"].as_str(), record["updated_by"].as_str()), (Some("ender"), Some("restart")));
+    assert_eq!(record["world"]["size"], std::fs::metadata(base.join("content/Season_14.zip")).unwrap().len());
+    assert!(std::fs::read_dir(base.join("content")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with('.')), "no partial file left");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// "At the next restart": End season only queues the details and leaves the
 /// server alone; the next Restart from the Console is the end-season job, and
 /// a Stop is too, leaving the server down for the next Start.
@@ -3231,9 +3333,19 @@ async fn a_queued_season_end_happens_at_the_next_restart() {
         "next_season": season + 1, "next_theme": "Glacier", "seed": "42", "at_next_restart": at_next_restart
     });
 
-    // Queued: nothing on the server changes.
+    // Queued: nothing on the server changes. The server runs and RCON isn't
+    // set up here, so the world can't be archived early; it is at the restart.
     let resp = test::call_service(&app, call("POST", "/api/admin/season/end", Some(end_body(9, true)))).await;
     assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["job"], serde_json::Value::Null);
+    assert!(body["archive_skipped"].as_str().unwrap().contains("RCON"), "{body}");
+    assert!(!base.join("content/Season_9.zip").exists());
+    assert_eq!(
+        test::call_service(&app, call("POST", "/api/admin/season/pending/archive", None)).await.status(),
+        StatusCode::CONFLICT,
+        "nor on request"
+    );
     assert!(pending_path.is_file());
     assert!(seen.lock().unwrap().is_empty(), "the server is left alone");
     assert!(base.join("server/world/level.dat").is_file());

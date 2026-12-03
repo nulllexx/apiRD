@@ -7,7 +7,10 @@
 //! `routes::console::queue_power_action`). A Stop does the same and leaves the
 //! server down, so the next Start brings up the new season.
 //!
-//! Nothing is touched while it waits, so it can be cancelled at any time. It
+//! The world is archived as soon as it is queued, with the server left
+//! running (see `season::end::run_archive`); the restart replaces that
+//! archive with the final world. Nothing else is touched while it waits, so
+//! it can be cancelled at any time. It
 //! is kept on disk, at [`AppConfig::season_pending_path`](crate::config::AppConfig),
 //! so it survives the API restarting.
 
@@ -26,6 +29,20 @@ pub struct Pending {
     pub request: EndRequest,
     pub queued_by: String,
     pub queued_at: DateTime<Utc>,
+    /// Set once the world has been archived early, with the server left
+    /// running (see [`super::end::run_archive`]). The restart that ends the
+    /// season then replaces that download with the final world, and taking
+    /// the season end off the queue removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<EarlyArchive>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EarlyArchive {
+    pub at: DateTime<Utc>,
+    pub by: String,
+    /// The zip's size in bytes.
+    pub size: u64,
 }
 
 fn parse(bytes: &[u8]) -> Result<Pending, String> {
@@ -83,7 +100,7 @@ mod tests {
             "next_season": 10, "next_theme": "Glacier", "seed": "42", "at_next_restart": true
         }))
         .unwrap();
-        let pending = Pending { request, queued_by: "bako".into(), queued_at: Utc::now() };
+        let pending = Pending { request, queued_by: "bako".into(), queued_at: Utc::now(), archived: None };
         write(&path, &pending).await.unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("at_next_restart"), "the flag is how it was queued, not part of it");

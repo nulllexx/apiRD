@@ -442,6 +442,42 @@ impl ArchiveStore {
         self.write(archive, true)
     }
 
+    /// Replace a record the server built, when the world it describes is
+    /// archived again.
+    pub fn replace(&self, archive: &Archive) -> Result<(), StoreError> {
+        let _guard = lock();
+        self.write(archive, false)
+    }
+
+    /// A record's bytes as they are on disk, valid or not; `None` if absent.
+    pub fn read_raw(&self, season: u32) -> Result<Option<Vec<u8>>, StoreError> {
+        match fs::read(self.path(season)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    }
+
+    /// Put back bytes [`read_raw`](Self::read_raw) returned.
+    pub fn put_raw(&self, season: u32, bytes: &[u8]) -> io::Result<()> {
+        let _guard = lock();
+        fs::create_dir_all(&self.dir)?;
+        write_public_file(&self.dir, &self.path(season), bytes, false)
+    }
+
+    /// Remove a season's record and its download from this site, as far as
+    /// they exist. For an early archive whose season end was called off.
+    pub fn remove_early(&self, season: u32) -> io::Result<()> {
+        let _guard = lock();
+        for path in [self.path(season), self.content_dir.join(zip_name(season))] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn write(&self, archive: &Archive, create_new: bool) -> Result<(), StoreError> {
         fs::create_dir_all(&self.dir).map_err(StoreError::Io)?;
         let mut bytes = serde_json::to_vec_pretty(archive).map_err(|e| StoreError::Io(e.into()))?;
