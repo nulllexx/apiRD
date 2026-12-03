@@ -162,6 +162,11 @@ class Element {
 
     appendChild(node) {
         if (this._text !== null) { this.childNodes.push(new TextNode(this._text)); this._text = null; }
+        // As in a browser, a node has one place: appending moves it.
+        if (node.parentNode && node.parentNode.childNodes) {
+            const i = node.parentNode.childNodes.indexOf(node);
+            if (i !== -1) node.parentNode.childNodes.splice(i, 1);
+        }
         node.parentNode = this;
         this.childNodes.push(node);
         return node;

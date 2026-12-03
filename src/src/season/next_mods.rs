@@ -12,15 +12,17 @@
 //! 1. **Nothing runs early.** Uploads land in `MOD_STAGING_DIR`, outside the
 //!    server directory and outside the web root, where neither the server nor
 //!    the website reads them. They reach `mods/` and `plugins/` only during the
-//!    end-season job, with the server stopped.
+//!    end-season job, or a mid-season apply (`super::apply`), with the server
+//!    stopped.
 //! 2. **Only jars of the right kind.** A name is a plain `*.jar` name; the file
 //!    must be a readable jar of at most [`MAX_JAR_BYTES`], with NeoForge mod
 //!    metadata for a mod and a `plugin.yml` for a plugin.
 //! 3. **What was reviewed is what is installed.** Every upload's SHA-256 is
 //!    recorded, shown, and checked again before the jar is installed; a staged
 //!    file that changed since is refused. The panel sends the staging version
-//!    it showed with "End season", and a mismatch is refused. While a season
-//!    end is queued or running, the staging area is frozen.
+//!    it showed with "End season" (or "Apply"), and a mismatch is refused.
+//!    While a season end or an apply is queued or running, the staging area
+//!    is frozen.
 //! 4. **Nothing is lost.** Jars that go -- removed, or replaced by an upload of
 //!    the same mod or plugin -- are moved to `.rd-replaced/` in the server
 //!    directory, never deleted. If any step of the install fails, every step
@@ -676,6 +678,65 @@ impl Staging {
     }
 }
 
+/// Put back what an earlier [`Staging::install`] changed, given what it
+/// installed and what it moved aside into `backup`: the jars it installed
+/// are moved to `backup/undone/`, and the ones it moved aside go back. The
+/// server must be stopped. Everything is checked before anything moves, and
+/// if a move fails the ones before it are undone.
+pub fn revert(
+    cfg: &AppConfig,
+    backup: &Path,
+    installed: &[(Kind, String)],
+    moved: &[(Kind, String)],
+) -> Result<Installed, String> {
+    let is_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    for (_, file) in installed.iter().chain(moved) {
+        check_jar_name(file).map_err(|e| e.to_string())?;
+    }
+    for (kind, file) in installed {
+        if !is_file(&kind.target(cfg).join(file)) {
+            return Err(format!("{}/{file}, which was installed then, isn't on the server any more", kind.as_str()));
+        }
+    }
+    for (kind, file) in moved {
+        if !is_file(&backup.join(kind.as_str()).join(file)) {
+            return Err(format!("The kept {}/{file} is missing from {}", kind.as_str(), backup.display()));
+        }
+        let freed = installed.iter().any(|(k, f)| k == kind && f == file);
+        if !freed && fs::symlink_metadata(kind.target(cfg).join(file)).is_ok() {
+            return Err(format!("{}/{file} is on the server again, so the kept one can't be put back", kind.as_str()));
+        }
+    }
+
+    let undone = backup.join("undone");
+    let mut done = Installed { steps: Vec::new(), backup: undone.clone(), installed: 0, moved: 0 };
+    let result = (|| -> Result<(), String> {
+        for (kind, file) in installed {
+            let dir = undone.join(kind.as_str());
+            fs::create_dir_all(&dir).map_err(|e| format!("{} can't be created ({e})", dir.display()))?;
+            let (from, to) = (kind.target(cfg).join(file), dir.join(file));
+            move_file(&from, &to).map_err(|e| format!("{}/{file} couldn't be moved aside ({e})", kind.as_str()))?;
+            done.steps.push(Step::Moved { from, to });
+            done.moved += 1;
+        }
+        for (kind, file) in moved {
+            let (kept, target) = (backup.join(kind.as_str()).join(file), kind.target(cfg).join(file));
+            move_file(&kept, &target).map_err(|e| format!("{}/{file} couldn't be put back ({e})", kind.as_str()))?;
+            // Undone by moving it back where it was kept.
+            done.steps.push(Step::Moved { from: kept, to: target });
+            done.installed += 1;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        return Err(match done.undo() {
+            Ok(()) => format!("{e}. The mods and plugins were left as they were."),
+            Err(u) => format!("{e}. Putting the mods and plugins back ALSO failed: {u}"),
+        });
+    }
+    Ok(done)
+}
+
 enum Step {
     Moved { from: PathBuf, to: PathBuf },
     Installed { path: PathBuf },
@@ -923,6 +984,46 @@ mod tests {
         staging.clear().unwrap();
         assert!(staging.summary(&cfg).unwrap().empty);
         assert!(staging.install(&cfg, 10).unwrap().is_none(), "nothing staged, nothing done");
+    }
+
+    #[test]
+    fn an_install_can_be_reverted_and_a_revert_that_cant_finish_changes_nothing() {
+        let (s, cfg) = setup();
+        // Same name as the jar it replaces: the revert must free the name first.
+        upload(&s, &cfg, Kind::Mods, "create-6.0.6.jar", &create_7()).unwrap();
+        upload(&s, &cfg, Kind::Mods, "spark-1.0.jar", &[("META-INF/neoforge.mods.toml", "[[mods]]\nmodId=\"spark\"\n")]).unwrap();
+        let staging = Staging::new(&cfg);
+        staging.set_removal(&cfg, Kind::Plugins, "EssentialsX-2.21.jar", true, "bako").unwrap();
+        let done = staging.install(&cfg, 9).unwrap().unwrap();
+        let installed = [(Kind::Mods, "create-6.0.6.jar".to_string()), (Kind::Mods, "spark-1.0.jar".to_string())];
+        let moved = [(Kind::Mods, "create-6.0.6.jar".to_string()), (Kind::Plugins, "EssentialsX-2.21.jar".to_string())];
+        let names = |d: &Path| -> Vec<String> {
+            let mut n: Vec<String> = fs::read_dir(d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            n.sort();
+            n
+        };
+        let version_of_create = || fs::read(s.0.join("server/mods/create-6.0.6.jar")).unwrap();
+        let installed_create = version_of_create();
+
+        // A jar the revert would put back is in the way: nothing moves.
+        fs::write(s.0.join("server/plugins/EssentialsX-2.21.jar"), b"someone put it back by hand").unwrap();
+        let err = revert(&cfg, &done.backup, &installed, &moved).err().expect("refused");
+        assert!(err.contains("plugins/EssentialsX-2.21.jar is on the server again"), "{err}");
+        assert_eq!(names(&s.0.join("server/mods")), ["create-6.0.6.jar", "jei-19.0.jar", "spark-1.0.jar"]);
+        assert_eq!(version_of_create(), installed_create);
+        fs::remove_file(s.0.join("server/plugins/EssentialsX-2.21.jar")).unwrap();
+
+        // An installed jar that's gone: refused too.
+        let err = revert(&cfg, &done.backup, &[(Kind::Mods, "nope.jar".to_string())], &[]).err().expect("refused");
+        assert!(err.contains("isn't on the server any more"), "{err}");
+        assert!(revert(&cfg, &done.backup, &[(Kind::Mods, "../x.jar".to_string())], &[]).is_err(), "plain names only");
+
+        let reverted = revert(&cfg, &done.backup, &installed, &moved).unwrap();
+        assert_eq!((reverted.installed, reverted.moved), (2, 2));
+        assert_eq!(names(&s.0.join("server/mods")), ["create-6.0.6.jar", "jei-19.0.jar"]);
+        assert_ne!(version_of_create(), installed_create, "the old jar is back");
+        assert_eq!(names(&s.0.join("server/plugins")), ["EssentialsX-2.21.jar"]);
+        assert_eq!(names(&done.backup.join("undone/mods")), ["create-6.0.6.jar", "spark-1.0.jar"], "the applied jars are kept");
     }
 
     #[test]

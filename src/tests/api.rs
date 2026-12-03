@@ -3082,6 +3082,259 @@ async fn client_only_mods_are_listed_for_players_straight_away() {
 
 /// A stand-in for the mc-control sidecar: answers every command queued in
 /// `control`, keeps the status file in step, and records the order.
+/// Applying the staged mods and plugins mid-season: what it risks is said
+/// first; it is queued for the next restart (freezing the staged changes and
+/// refusing a season end meanwhile), cancelled, queued again, and carried out
+/// by the restart -- a private world snapshot first, then the install, on the
+/// same world and season. Then the apply is undone, with a snapshot of its
+/// own, and can't be undone twice.
+#[actix_web::test]
+async fn staged_mods_are_applied_mid_season_and_can_be_undone() {
+    let Some(pool) = shared_pool().await else {
+        eprintln!("skipping staged_mods_are_applied_mid_season_and_can_be_undone: TEST_DATABASE_URL not set");
+        return;
+    };
+    let _serialized = DB_TEST_LOCK.lock().await;
+    let _one_season_job = SEASON_JOB_LOCK.lock().await;
+
+    let clean = |pool: MySqlPool| async move {
+        sqlx::query(r"DELETE FROM users WHERE username LIKE 'applytest\_%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM roles WHERE name LIKE 'applytest-%'").execute(&pool).await.unwrap();
+        sqlx::query(r"DELETE FROM console_audit WHERE username LIKE 'applytest\_%'").execute(&pool).await.unwrap();
+    };
+    clean(pool.clone()).await;
+    let password_hash = bcrypt::hash("correct horse", 4).unwrap();
+    sqlx::query("INSERT INTO users (id, username, password_hash) VALUES ('applytest-id', 'applytest_admin', ?)")
+        .bind(&password_hash).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO roles (name, description, is_system) VALUES ('applytest-admin', '', FALSE)")
+        .execute(&pool).await.unwrap();
+    for permission in ["mods.upload", "season.end", "console.power", "console.view"] {
+        sqlx::query("INSERT INTO role_permissions (role_id, permission) SELECT id, ? FROM roles WHERE name = 'applytest-admin'")
+            .bind(permission).execute(&pool).await.unwrap();
+    }
+    grant_role(&pool, "applytest-id", "applytest-admin").await;
+
+    let base = std::env::temp_dir().join(format!("apird-apply-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for dir in ["server/world/region", "server/mods", "server/plugins/ServerSideUtils", "content", "control", "data"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    std::fs::write(
+        base.join("server/plugins/ServerSideUtils/season.json"),
+        r#"{"season":9,"theme":"S8 reboot","minecraft":"1.21.1","world":"world"}"#,
+    )
+    .unwrap();
+    std::fs::write(base.join("server/world/level.dat"), b"level").unwrap();
+    std::fs::write(base.join("server/world/region/r.0.0.mca"), vec![3u8; 4096]).unwrap();
+    let create_toml = |v: &str| format!("[[mods]]\nmodId=\"create\"\ndisplayName=\"Create\"\nversion=\"{v}\"\n");
+    std::fs::write(base.join("server/mods/create-6.0.6.jar"), jar_bytes(&[("META-INF/neoforge.mods.toml", &create_toml("6.0.6"))])).unwrap();
+    std::fs::write(
+        base.join("server/plugins/EssentialsX-2.21.jar"),
+        jar_bytes(&[("plugin.yml", "name: Essentials\nversion: 2.21\nmain: a.B\n")]),
+    )
+    .unwrap();
+    std::fs::write(base.join("control/status"), "running\n").unwrap();
+    let (sidecar, seen) = fake_sidecar(base.join("control"));
+
+    let mut state = test_state(pool.clone());
+    let path = |rel: &str| base.join(rel).to_string_lossy().into_owned();
+    state.config.season_override_path = path("server/plugins/ServerSideUtils/season-override.json");
+    state.config.minecraft_server_dir = path("server");
+    state.config.mods_dir = path("server/mods");
+    state.config.plugins_dir = path("server/plugins");
+    state.config.season_info_path = path("server/plugins/ServerSideUtils/season.json");
+    state.config.server_properties_path = path("server/server.properties");
+    state.config.seasons_path = path("content");
+    state.config.archives_dir = path("archives");
+    state.config.control_dir = path("control");
+    state.config.season_pending_path = path("data/season-end-pending.json");
+    state.config.mod_staging_dir = path("data/next-season-mods");
+    state.config.mod_sides_path = path("data/mod-sides.json");
+    state.config.mod_bundle_dir = path("data/mod-bundles");
+    state.config.client_mods_dir = path("data/client-mods");
+    state.config.world_snapshot_dir = path("data/snapshots");
+    state.config.restart_schedule_path = path("data/restart-schedule.json");
+    let app = test::init_service(App::new().app_data(web::Data::new(state)).configure(configure_api)).await;
+
+    let admin = session_cookie("applytest_admin", "applytest-id");
+    let call = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+        let req = match method {
+            "GET" => test::TestRequest::get(),
+            "DELETE" => test::TestRequest::delete(),
+            "PUT" => test::TestRequest::put(),
+            _ => test::TestRequest::post(),
+        }
+        .uri(uri)
+        .cookie(admin.clone())
+        .insert_header(("x-rd-panel", "1"));
+        match body {
+            Some(b) => req.set_json(b).to_request(),
+            None => req.to_request(),
+        }
+    };
+    let upload = |file: &str, bytes: &[u8]| {
+        let (body, content_type) = jar_upload_body("correct horse", file, bytes);
+        test::TestRequest::post()
+            .uri("/api/admin/mods/staged/mods")
+            .cookie(admin.clone())
+            .insert_header(("x-rd-panel", "1"))
+            .insert_header(("content-type", content_type))
+            .set_payload(body)
+            .to_request()
+    };
+    let overview = || async {
+        let resp = test::call_service(&app, call("GET", "/api/admin/mods", None)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        test::read_body_json::<serde_json::Value, _>(resp).await
+    };
+    let dir_entries = |rel: &str| -> Vec<String> {
+        let mut n: Vec<String> = std::fs::read_dir(base.join(rel)).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        n.sort();
+        n
+    };
+    let wait_for_job = || async {
+        let mut job = serde_json::Value::Null;
+        for _ in 0..100 {
+            let resp = test::call_service(&app, call("GET", "/api/admin/mods/apply", None)).await;
+            let body: serde_json::Value = test::read_body_json(resp).await;
+            job = body["job"].clone();
+            if job["state"] != "running" { break; }
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        job
+    };
+
+    // Nothing staged: nothing to apply, and nothing to undo.
+    let state = overview().await;
+    let version = state["staged"]["version"].as_str().unwrap().to_string();
+    let apply = |when: &str, version: &str, password: &str| {
+        call("POST", "/api/admin/mods/apply", Some(serde_json::json!({ "when": when, "version": version, "password": password })))
+    };
+    assert_eq!(test::call_service(&app, apply("now", &version, "correct horse")).await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        test::call_service(&app, call("POST", "/api/admin/mods/apply/undo", Some(serde_json::json!({ "password": "correct horse" })))).await.status(),
+        StatusCode::CONFLICT
+    );
+
+    // An older Create, and Essentials dropped: both are warned about.
+    let create5 = jar_bytes(&[("META-INF/neoforge.mods.toml", &create_toml("6.0.5"))]);
+    assert_eq!(test::call_service(&app, upload("create-6.0.5.jar", &create5)).await.status(), StatusCode::OK);
+    let resp = test::call_service(&app, call("PUT", "/api/admin/mods/removals", Some(serde_json::json!({ "kind": "plugins", "file": "EssentialsX-2.21.jar", "remove": true })))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let state = overview().await;
+    let version = state["staged"]["version"].as_str().unwrap().to_string();
+    let warnings = state["apply"]["warnings"].to_string();
+    assert!(warnings.contains("Create goes back from 6.0.6 to 6.0.5"), "{warnings}");
+    assert!(warnings.contains("The plugin Essentials is removed"), "{warnings}");
+    assert_eq!(state["apply"]["blocked"], serde_json::Value::Null);
+    assert_eq!(state["apply"]["server_state"], "running");
+
+    assert_eq!(test::call_service(&app, apply("whenever", &version, "correct horse")).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(test::call_service(&app, apply("now", "stale", "correct horse")).await.status(), StatusCode::CONFLICT, "not what was reviewed");
+    assert_eq!(test::call_service(&app, apply("now", &version, "wrong")).await.status(), StatusCode::UNAUTHORIZED);
+
+    // Queued: frozen, and a season end is refused until it is cancelled.
+    let resp = test::call_service(&app, apply("restart", &version, "correct horse")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["apply"]["pending"]["queued_by"], "applytest_admin");
+    assert!(body["frozen"].as_str().unwrap().contains("queued"), "{body}");
+    assert_eq!(test::call_service(&app, apply("restart", &version, "correct horse")).await.status(), StatusCode::CONFLICT, "once");
+    let spark = jar_bytes(&[("META-INF/neoforge.mods.toml", "[[mods]]\nmodId=\"spark\"\n")]);
+    assert_eq!(test::call_service(&app, upload("spark.jar", &spark)).await.status(), StatusCode::CONFLICT, "frozen while queued");
+    let end = serde_json::json!({
+        "season": 9, "started": null, "ended": "2026-12-03", "additional_info": "",
+        "next_season": 10, "next_theme": "Glacier", "seed": null, "mods_version": version, "at_next_restart": true
+    });
+    assert_eq!(test::call_service(&app, call("POST", "/api/admin/season/end", Some(end))).await.status(), StatusCode::CONFLICT);
+    assert_eq!(test::call_service(&app, call("DELETE", "/api/admin/mods/apply/pending", None)).await.status(), StatusCode::OK);
+    assert_eq!(test::call_service(&app, call("DELETE", "/api/admin/mods/apply/pending", None)).await.status(), StatusCode::CONFLICT);
+    assert_eq!(test::call_service(&app, apply("restart", &version, "correct horse")).await.status(), StatusCode::OK);
+    assert!(seen.lock().unwrap().is_empty(), "the server is left alone until the restart");
+
+    // The restart is the apply.
+    let resp = test::call_service(&app, call("POST", "/api/admin/console/power/restart", None)).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let power_job = body["job"].as_str().unwrap().to_string();
+    assert!(!base.join("data/next-season-mods/apply-pending.json").exists(), "off the queue as soon as it runs");
+    let job = wait_for_job().await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["kind"], "mods");
+    assert_eq!(*seen.lock().unwrap(), ["stop", "start"]);
+    assert_eq!(dir_entries("server/mods"), ["create-6.0.5.jar"]);
+    assert_eq!(dir_entries("server/plugins"), ["ServerSideUtils"]);
+    assert!(base.join("server/world/level.dat").is_file(), "the same world");
+    assert!(!base.join("content/Season_9.zip").exists(), "nothing is published");
+    let snapshots = dir_entries("data/snapshots");
+    assert_eq!(snapshots.len(), 1, "{snapshots:?}");
+    assert!(snapshots[0].starts_with("world-season-9-") && snapshots[0].ends_with("-before-apply.zip"), "{snapshots:?}");
+    {
+        let snapshot = base.join("data/snapshots").join(&snapshots[0]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777, 0o600, "private");
+        }
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&snapshot).unwrap()).unwrap();
+        assert_eq!(zip.by_name("world/region/r.0.0.mca").unwrap().size(), 4096);
+        assert!(zip.by_name("mods/create-6.0.6.jar").is_ok(), "the mods as they were");
+    }
+    let state = overview().await;
+    assert_eq!(state["staged"]["empty"], true, "applied, so no longer staged");
+    assert_eq!(state["frozen"], serde_json::Value::Null);
+    assert_eq!(state["apply"]["last"]["by"], "applytest_admin");
+    assert_eq!(state["apply"]["last"]["installed"][0]["file"], "create-6.0.5.jar");
+    assert_eq!(state["apply"]["snapshots"].as_array().unwrap().len(), 1);
+    let resp = test::call_service(&app, call("GET", &format!("/api/admin/console/power/result/{power_job}"), None)).await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!((body["modsApply"].as_bool(), body["phase"].as_str()), (Some(true), Some("done")), "{body}");
+    let resp = test::call_service(&app, call("GET", "/api/admin/season/end/status", None)).await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["job"], serde_json::Value::Null, "the Archives' season card doesn't show it");
+
+    // Undone: the previous jars go back, the applied ones are kept aside.
+    let undo = |password: &str| call("POST", "/api/admin/mods/apply/undo", Some(serde_json::json!({ "password": password })));
+    assert_eq!(test::call_service(&app, undo("wrong")).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(test::call_service(&app, undo("correct horse")).await.status(), StatusCode::ACCEPTED);
+    let job = wait_for_job().await;
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["kind"], "mods-undo");
+    assert_eq!(*seen.lock().unwrap(), ["stop", "start", "stop", "start"]);
+    assert_eq!(dir_entries("server/mods"), ["create-6.0.6.jar"]);
+    assert_eq!(dir_entries("server/plugins"), ["EssentialsX-2.21.jar", "ServerSideUtils"]);
+    let replaced = dir_entries("server/.rd-replaced");
+    assert_eq!(replaced.len(), 1, "{replaced:?}");
+    assert!(base.join("server/.rd-replaced").join(&replaced[0]).join("undone/mods/create-6.0.5.jar").is_file());
+    let snapshots = dir_entries("data/snapshots");
+    assert_eq!(snapshots.len(), 2, "{snapshots:?}");
+    assert!(snapshots.iter().any(|s| s.ends_with("-before-undo.zip")), "{snapshots:?}");
+    let state = overview().await;
+    assert_eq!(state["apply"]["last"], serde_json::Value::Null);
+    assert_eq!(test::call_service(&app, undo("correct horse")).await.status(), StatusCode::CONFLICT, "once");
+
+    let audited: Vec<(String, String)> = sqlx::query_as(
+        "SELECT command, outcome FROM console_audit WHERE username = 'applytest_admin' AND kind = 'mods' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let audited: Vec<(&str, &str)> = audited.iter().map(|(c, o)| (c.as_str(), o.as_str())).collect();
+    for expected in [
+        ("apply the staged mods and plugins now", "failed"),
+        ("queue the staged mods and plugins to be applied at the next restart", "ok"),
+        ("cancel applying the staged mods and plugins at the next restart", "ok"),
+        ("apply the staged mods and plugins (restart, queued by applytest_admin)", "ok"),
+    ] {
+        assert!(audited.contains(&expected), "{expected:?} in {audited:?}");
+    }
+    assert!(audited.iter().any(|(c, o)| c.starts_with("undo the mods and plugins applytest_admin applied at") && *o == "ok"), "{audited:?}");
+
+    sidecar.abort();
+    clean(pool).await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn fake_sidecar(control: std::path::PathBuf) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let log = seen.clone();

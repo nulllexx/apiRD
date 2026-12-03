@@ -90,10 +90,10 @@ pub fn read_season_info(path: &str) -> Result<SeasonInfo, String> {
 
 /// One file going into the zip.
 #[derive(Debug, Clone)]
-struct Item {
-    abs: PathBuf,
-    name: String,
-    size: u64,
+pub(super) struct Item {
+    pub(super) abs: PathBuf,
+    pub(super) name: String,
+    pub(super) size: u64,
 }
 
 /// Everything an end of season would do, worked out without doing it. Shown
@@ -134,7 +134,7 @@ pub struct Plan {
     /// refused until it can, so nothing staged is silently skipped.
     pub next_mods_error: Option<String>,
     #[serde(skip)]
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
 }
 
 /// A single plain name: what a world folder must be.
@@ -444,6 +444,9 @@ pub struct Progress {
     pub zip_url: Option<String>,
     pub record_url: Option<String>,
     pub finished_at: Option<String>,
+    /// Finished, but something needs a look: the server hasn't answered
+    /// since mods were applied (see [`super::apply`]).
+    pub warning: Option<String>,
     #[serde(skip)]
     table: &'static [Stage],
 }
@@ -455,7 +458,7 @@ fn jobs() -> &'static Mutex<Option<Job>> {
     &CURRENT
 }
 
-fn locked(job: &Job) -> std::sync::MutexGuard<'_, Progress> {
+pub(super) fn locked(job: &Job) -> std::sync::MutexGuard<'_, Progress> {
     job.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -475,6 +478,30 @@ pub fn archive_running() -> bool {
     })
 }
 
+/// Whether mods and plugins are being applied mid-season, or an apply
+/// undone, right now (see [`super::apply`]).
+pub fn mods_running() -> bool {
+    let slot = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    slot.as_ref().is_some_and(|job| {
+        let p = locked(job);
+        p.state == "running" && p.kind.starts_with("mods")
+    })
+}
+
+/// Why nothing else can touch the server right now, if a job in the slot is
+/// running: said in the words of that job.
+pub fn busy_reason() -> Option<&'static str> {
+    let slot = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    let job = slot.as_ref()?;
+    let p = locked(job);
+    (p.state == "running").then_some(match p.kind {
+        "archive" => "The world is being archived",
+        "mods" => "The staged mods and plugins are being applied",
+        "mods-undo" => "The last mod change is being undone",
+        _ => "A season is being ended",
+    })
+}
+
 /// The running job, or the last one to finish.
 pub fn current() -> Option<Progress> {
     let slot = jobs().lock().unwrap_or_else(|e| e.into_inner());
@@ -491,11 +518,17 @@ pub fn begin(season: u32, by: &str, leave_stopped: bool) -> Option<Job> {
 /// `None` if a job is already running. It shares the slot with ending the
 /// season, so the two never overlap.
 pub fn begin_archive(season: u32, by: &str) -> Option<Job> {
+    begin_kind("archive", ARCHIVE_STAGES, season, by)
+}
+
+/// Claim the slot for another kind of job with its own steps.
+pub(super) fn begin_kind(kind: &'static str, table: &'static [Stage], season: u32, by: &str) -> Option<Job> {
     let mut progress = new_progress(season, by, false);
-    progress.kind = "archive";
-    progress.table = ARCHIVE_STAGES;
-    progress.stages = ARCHIVE_STAGES.iter().map(|s| s.1).collect();
-    progress.stage_label = ARCHIVE_STAGES[0].1;
+    progress.kind = kind;
+    progress.table = table;
+    progress.stages = table.iter().map(|s| s.1).collect();
+    progress.stage = table[0].0;
+    progress.stage_label = table[0].1;
     claim(progress)
 }
 
@@ -535,6 +568,7 @@ fn new_progress(season: u32, by: &str, leave_stopped: bool) -> Progress {
         zip_url: None,
         record_url: None,
         finished_at: None,
+        warning: None,
         table: STAGES,
     }
 }
@@ -543,7 +577,7 @@ fn stage_base(table: &[Stage], index: usize) -> f32 {
     table[..index].iter().map(|s| s.2).sum()
 }
 
-fn set_stage(job: &Job, key: &str) {
+pub(super) fn set_stage(job: &Job, key: &str) {
     let mut p = locked(job);
     let table = p.table;
     let index = table.iter().position(|s| s.0 == key).expect("known stage");
@@ -554,7 +588,7 @@ fn set_stage(job: &Job, key: &str) {
     p.current_file = None;
 }
 
-fn note(job: &Job, message: impl Into<String>) {
+pub(super) fn note(job: &Job, message: impl Into<String>) {
     locked(job).notes.push(message.into());
 }
 
@@ -563,7 +597,7 @@ pub fn abandon(job: &Job, why: String) {
     finish(job, Some(why));
 }
 
-fn finish(job: &Job, error: Option<String>) {
+pub(super) fn finish(job: &Job, error: Option<String>) {
     let mut p = locked(job);
     p.state = if error.is_some() { "failed" } else { "done" };
     if error.is_none() {
@@ -584,7 +618,7 @@ fn store_only(name: &str) -> bool {
 
 /// Write the zip to `tmp`, reporting progress. Returns its size and the
 /// files it holds, with their sizes.
-fn write_zip(items: &[Item], tmp: &Path, job: &Job) -> io::Result<(u64, Vec<(String, u64)>)> {
+pub(super) fn write_zip(items: &[Item], tmp: &Path, job: &Job) -> io::Result<(u64, Vec<(String, u64)>)> {
     use zip::write::SimpleFileOptions;
     use zip::CompressionMethod;
 
@@ -667,7 +701,7 @@ fn write_zip(items: &[Item], tmp: &Path, job: &Job) -> io::Result<(u64, Vec<(Str
 /// Read the finished zip's directory back and compare it with what was
 /// written: every file present once, at its full size. The world is deleted
 /// on the strength of this, so it is not skipped.
-fn verify_zip(path: &Path, written: &[(String, u64)]) -> Result<(), String> {
+pub(super) fn verify_zip(path: &Path, written: &[(String, u64)]) -> Result<(), String> {
     let file = fs::File::open(path).map_err(|e| format!("The zip couldn't be reopened to check it: {e}"))?;
     let mut zip = zip::ZipArchive::new(io::BufReader::new(file))
         .map_err(|e| format!("The zip is not readable: {e}"))?;
@@ -903,16 +937,19 @@ async fn archive_steps(
 
     set_stage(job, "zip");
     let tmp = Path::new(&cfg.seasons_path).join(format!(".{}.{}.partial", plan.zip_name, uuid::Uuid::new_v4().simple()));
-    let zipped = {
-        let (items, tmp, job) = (plan.items.clone(), tmp.clone(), job.clone());
-        tokio::task::spawn_blocking(move || {
-            let (size, written) = write_zip(&items, &tmp, &job).map_err(|e| format!("Zipping failed: {e}"))?;
-            verify_zip(&tmp, &written)?;
-            Ok::<u64, String>(size)
-        })
-        .await
-        .map_err(|e| format!("Zipping failed: {e}"))
-        .and_then(|r| r)
+    let zipped = match walk_again(&cfg, job, plan.season).await {
+        Ok(items) => {
+            let (tmp, job) = (tmp.clone(), job.clone());
+            tokio::task::spawn_blocking(move || {
+                let (size, written) = write_zip(&items, &tmp, &job).map_err(|e| format!("Zipping failed: {e}"))?;
+                verify_zip(&tmp, &written)?;
+                Ok::<u64, String>(size)
+            })
+            .await
+            .map_err(|e| format!("Zipping failed: {e}"))
+            .and_then(|r| r)
+        }
+        Err(e) => Err(e),
     };
 
     set_stage(job, "resume");
@@ -955,6 +992,25 @@ async fn archive_steps(
     }
     note(job, "Players keep playing; the restart that ends the season replaces this with the final world");
     Ok(())
+}
+
+/// The files to zip, listed again once the world is saved or the server
+/// stopped: that save writes region files for chunks saved for the first
+/// time, which a list from before it would leave out of the zip.
+pub(super) async fn walk_again(cfg: &AppConfig, job: &Job, season: u32) -> Result<Vec<Item>, String> {
+    let fresh = {
+        let cfg = cfg.clone();
+        tokio::task::spawn_blocking(move || plan(&cfg))
+            .await
+            .map_err(|e| format!("The world couldn't be listed again: {e}"))??
+    };
+    if fresh.season != season {
+        return Err(format!("ServerSideUtils now reports season {}, not {season}", fresh.season));
+    }
+    let mut p = locked(job);
+    p.bytes_total = fresh.items.iter().map(|i| i.size).sum();
+    p.files_total = fresh.items.len() as u64;
+    Ok(fresh.items)
 }
 
 /// `save-on`, tried twice. Failing that, the job says what to do.
@@ -1139,10 +1195,11 @@ async fn run_steps(
     *stopped_by_us = initial == ServerState::Running;
 
     set_stage(job, "zip");
+    let items = walk_again(&cfg, job, plan.season).await.map_err(|e| format!("{e}. Nothing was changed."))?;
     let content = PathBuf::from(&cfg.seasons_path);
     let tmp = content.join(format!(".{}.{}.partial", plan.zip_name, uuid::Uuid::new_v4().simple()));
     let zipped = {
-        let (items, tmp, job) = (plan.items.clone(), tmp.clone(), job.clone());
+        let (tmp, job) = (tmp.clone(), job.clone());
         tokio::task::spawn_blocking(move || {
             let (size, written) = write_zip(&items, &tmp, &job).map_err(|e| format!("Zipping failed: {e}"))?;
             verify_zip(&tmp, &written)?;

@@ -197,6 +197,10 @@ pub struct PowerJob {
     /// for the next restart: the Arclight version going in. Its progress is
     /// the update job's (`console::software`).
     pub software_update: Option<String>,
+    /// Set when this action is applying the staged mods and plugins, queued
+    /// for the next restart. Its progress is the season job's
+    /// (`season::apply`).
+    pub mods_apply: bool,
     started: std::time::Instant,
 }
 
@@ -224,6 +228,7 @@ impl PowerJobs {
             output: None,
             season_end: None,
             software_update: None,
+            mods_apply: false,
             started: std::time::Instant::now(),
         };
 

@@ -119,6 +119,10 @@ pub struct AppConfig {
     /// (`season::client_only`). Listed on the website's mod page straight
     /// away. Must be outside the server directory and the website.
     pub client_mods_dir: String,
+    /// Private snapshots of the world taken before mods are applied
+    /// mid-season (`season::apply`). Never published; must be outside the
+    /// server directory and the website.
+    pub world_snapshot_dir: String,
     /// The jar the Minecraft container runs (`CUSTOM_SERVER` in
     /// docker-compose.yml). Replaced by a software update.
     pub software_jar_path: String,
@@ -327,6 +331,10 @@ impl AppConfig {
             client_mods_dir: optional(
                 "CLIENT_MODS_DIR",
                 "/home/useradmin/api/mainapi/data/client-mods",
+            ),
+            world_snapshot_dir: optional(
+                "WORLD_SNAPSHOT_DIR",
+                "/home/useradmin/api/mainapi/data/world-snapshots",
             ),
             software_jar_path: optional("SOFTWARE_JAR_PATH", "/mcserver/software.jar"),
             software_dir: optional(
