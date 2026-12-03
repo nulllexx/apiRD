@@ -174,6 +174,16 @@ pub async fn run(state: crate::AppState) {
         if warnings.is_empty() && !restart {
             continue;
         }
+        // An early archive takes a few minutes and leaves the server up; the
+        // restart -- likely the one that ends that season -- waits for it
+        // rather than being skipped.
+        if restart && crate::season::end::archive_running() {
+            log::info!("restart schedule: waiting for the world archive to finish before restarting");
+            let give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(60 * 60);
+            while crate::season::end::archive_running() && tokio::time::Instant::now() < give_up {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
         if crate::season::end::is_running() || crate::console::software::is_running() {
             continue;
         }

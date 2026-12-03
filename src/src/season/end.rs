@@ -388,8 +388,11 @@ impl EndRequest {
     }
 }
 
+/// A job step: its key, its label, and how much of the bar it takes.
+pub type Stage = (&'static str, &'static str, f32);
+
 /// The job's steps, with how much of the bar each takes.
-pub const STAGES: &[(&str, &str, f32)] = &[
+pub const STAGES: &[Stage] = &[
     ("check", "Checking the season, files and free space", 2.0),
     ("stop", "Saving the world and stopping the server", 6.0),
     ("zip", "Zipping the world and mods", 70.0),
@@ -401,12 +404,26 @@ pub const STAGES: &[(&str, &str, f32)] = &[
     ("start", "Starting the server on a new world", 6.0),
 ];
 
+/// The steps of archiving the world early, while the server keeps running
+/// (see [`run_archive`]). "zip" is the third step here too.
+pub const ARCHIVE_STAGES: &[Stage] = &[
+    ("check", "Checking the season, files and free space", 2.0),
+    ("save", "Saving the world and pausing autosave", 6.0),
+    ("zip", "Zipping the world and mods", 80.0),
+    ("resume", "Turning autosave back on", 2.0),
+    ("record", "Writing the archive record", 4.0),
+    ("publish", "Publishing the download", 6.0),
+];
+
 /// The last stage's label when the job stands in for a Stop.
 const LEAVE_STOPPED: &str = "Leaving the server stopped; the next start brings the new season";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Progress {
     pub id: String,
+    /// `end`: the season is being ended. `archive`: the world is being
+    /// archived ahead of a queued season end, with the server left running.
+    pub kind: &'static str,
     pub season: u32,
     pub started_by: String,
     pub started_at: String,
@@ -427,6 +444,8 @@ pub struct Progress {
     pub zip_url: Option<String>,
     pub record_url: Option<String>,
     pub finished_at: Option<String>,
+    #[serde(skip)]
+    table: &'static [Stage],
 }
 
 pub type Job = Arc<Mutex<Progress>>;
@@ -446,6 +465,16 @@ pub fn is_running() -> bool {
     slot.as_ref().is_some_and(|job| locked(job).state == "running")
 }
 
+/// Whether the world is being archived early right now (a job that leaves
+/// the server running, unlike ending the season).
+pub fn archive_running() -> bool {
+    let slot = jobs().lock().unwrap_or_else(|e| e.into_inner());
+    slot.as_ref().is_some_and(|job| {
+        let p = locked(job);
+        p.state == "running" && p.kind == "archive"
+    })
+}
+
 /// The running job, or the last one to finish.
 pub fn current() -> Option<Progress> {
     let slot = jobs().lock().unwrap_or_else(|e| e.into_inner());
@@ -455,11 +484,27 @@ pub fn current() -> Option<Progress> {
 /// Claim the single job slot, or `None` if a job is already running.
 /// `leave_stopped` names the last stage for a job standing in for a Stop.
 pub fn begin(season: u32, by: &str, leave_stopped: bool) -> Option<Job> {
+    claim(new_progress(season, by, leave_stopped))
+}
+
+/// Claim the slot for archiving the world early (see [`run_archive`]), or
+/// `None` if a job is already running. It shares the slot with ending the
+/// season, so the two never overlap.
+pub fn begin_archive(season: u32, by: &str) -> Option<Job> {
+    let mut progress = new_progress(season, by, false);
+    progress.kind = "archive";
+    progress.table = ARCHIVE_STAGES;
+    progress.stages = ARCHIVE_STAGES.iter().map(|s| s.1).collect();
+    progress.stage_label = ARCHIVE_STAGES[0].1;
+    claim(progress)
+}
+
+fn claim(progress: Progress) -> Option<Job> {
     let mut slot = jobs().lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|job| locked(job).state == "running") {
         return None;
     }
-    let job = Arc::new(Mutex::new(new_progress(season, by, leave_stopped)));
+    let job = Arc::new(Mutex::new(progress));
     *slot = Some(job.clone());
     Some(job)
 }
@@ -467,6 +512,7 @@ pub fn begin(season: u32, by: &str, leave_stopped: bool) -> Option<Job> {
 fn new_progress(season: u32, by: &str, leave_stopped: bool) -> Progress {
     Progress {
         id: uuid::Uuid::new_v4().to_string(),
+        kind: "end",
         season,
         started_by: by.to_string(),
         started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -489,20 +535,22 @@ fn new_progress(season: u32, by: &str, leave_stopped: bool) -> Progress {
         zip_url: None,
         record_url: None,
         finished_at: None,
+        table: STAGES,
     }
 }
 
-fn stage_base(index: usize) -> f32 {
-    STAGES[..index].iter().map(|s| s.2).sum()
+fn stage_base(table: &[Stage], index: usize) -> f32 {
+    table[..index].iter().map(|s| s.2).sum()
 }
 
 fn set_stage(job: &Job, key: &str) {
-    let index = STAGES.iter().position(|s| s.0 == key).expect("known stage");
     let mut p = locked(job);
-    p.stage = STAGES[index].0;
-    p.stage_label = p.stages.get(index).copied().unwrap_or(STAGES[index].1);
+    let table = p.table;
+    let index = table.iter().position(|s| s.0 == key).expect("known stage");
+    p.stage = table[index].0;
+    p.stage_label = p.stages.get(index).copied().unwrap_or(table[index].1);
     p.stage_index = index;
-    p.percent = stage_base(index);
+    p.percent = stage_base(table, index);
     p.current_file = None;
 }
 
@@ -550,7 +598,11 @@ fn write_zip(items: &[Item], tmp: &Path, job: &Job) -> io::Result<(u64, Vec<(Str
     let mut zip = zip::ZipWriter::new(BufWriter::new(options.open(tmp)?));
     let mut buffer = vec![0u8; COPY_BUFFER];
     let total: u64 = items.iter().map(|i| i.size).sum();
-    let (base, weight) = (stage_base(2), STAGES[2].2);
+    let (base, weight) = {
+        let table = locked(job).table;
+        let index = table.iter().position(|s| s.0 == "zip").expect("a zip stage");
+        (stage_base(table, index), table[index].2)
+    };
     let mut done: u64 = 0;
     let mut skipped = 0;
     let mut written = Vec::with_capacity(items.len());
@@ -631,6 +683,297 @@ fn verify_zip(path: &Path, written: &[(String, u64)]) -> Result<(), String> {
     Ok(())
 }
 
+/// Write the season's archive record for the zip at `tmp`, then publish the
+/// zip. On failure `tmp` is removed and the record is put back as it was.
+///
+/// `replace`: an early archive of this season (see [`run_archive`]) may be
+/// there, and is replaced. The record keeps what people set in it since --
+/// theme, dates, notes -- and gets the new download's size, the mods and
+/// the update stamp. Without `replace` neither file may exist yet.
+#[allow(clippy::too_many_arguments)]
+fn record_and_publish(
+    cfg: &AppConfig,
+    job: &Job,
+    plan: &Plan,
+    request: &EndRequest,
+    by: &str,
+    tmp: &Path,
+    size: u64,
+    replace: bool,
+) -> Result<(), String> {
+    set_stage(job, "record");
+    let fail = |message: String| {
+        let _ = fs::remove_file(tmp);
+        message
+    };
+    let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut mods: Vec<ModEntry> = plan.mods.iter().map(ModEntry::from).collect();
+    archive::sort_mods(&mut mods);
+    let input = archive::ArchiveInput {
+        season: plan.season,
+        theme: plan.theme.clone(),
+        started: request.started,
+        ended: request.ended,
+        minecraft_version: plan.minecraft.clone(),
+        has_world: true,
+        world_url: None,
+        mods,
+        additional_info: request.additional_info.clone(),
+    };
+    // The same validation a hand-made record gets.
+    let input = archive::validate(&input)
+        .map_err(|e| fail(format!("The archive record was refused ({e}). Nothing was changed.")))?;
+    let store = ArchiveStore::new(&cfg.archives_dir, &cfg.seasons_path);
+    let mut world = store.world_for(plan.season);
+    world.size = Some(size);
+
+    let earlier = if replace {
+        store
+            .read_raw(plan.season)
+            .map_err(|e| fail(format!("The earlier archive record can't be read ({e:?}). Nothing was changed.")))?
+    } else {
+        None
+    };
+    let previous = earlier
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Archive>(bytes).ok())
+        .filter(|old| old.season == plan.season);
+    let record = match previous {
+        Some(old) => Archive {
+            world: Some(world),
+            mods: input.mods,
+            minecraft_version: input.minecraft_version.or(old.minecraft_version.clone()),
+            updated_at: stamp,
+            updated_by: by.to_string(),
+            ..old
+        },
+        None => Archive {
+            schema: archive::SCHEMA,
+            season: input.season,
+            theme: input.theme,
+            started: input.started,
+            ended: input.ended,
+            minecraft_version: input.minecraft_version,
+            world: Some(world),
+            mods: input.mods,
+            additional_info: input.additional_info,
+            created_at: stamp.clone(),
+            created_by: by.to_string(),
+            updated_at: stamp,
+            updated_by: by.to_string(),
+        },
+    };
+    let stored = if earlier.is_some() { store.replace(&record) } else { store.create(&record) };
+    if let Err(e) = stored {
+        return Err(fail(format!("The archive record couldn't be written ({e:?}). Nothing was changed.")));
+    }
+    let undo_record = || match &earlier {
+        Some(bytes) => store.put_raw(plan.season, bytes),
+        None => store.remove_new(plan.season),
+    };
+
+    set_stage(job, "publish");
+    let target = Path::new(&cfg.seasons_path).join(&plan.zip_name);
+    if let Err(e) = archive::publish(tmp, &target, !replace) {
+        let _ = fs::remove_file(tmp);
+        let undone = undo_record();
+        let mut message = match e.kind() {
+            io::ErrorKind::AlreadyExists => format!("{} appeared while zipping; it was left alone.", plan.zip_name),
+            _ => format!("The zip couldn't be published ({e})."),
+        };
+        match undone {
+            Ok(()) => message.push_str(" Nothing was changed."),
+            Err(u) => message.push_str(&format!(" Putting the archive record back also failed ({u}).")),
+        }
+        return Err(message);
+    }
+    let mut p = locked(job);
+    p.zip_url = Some(plan.zip_url.clone());
+    p.record_url = Some(plan.record_url.clone());
+    Ok(())
+}
+
+/// Archive the world while the server keeps running, for a season end
+/// queued for the next restart: players keep playing, and the download and
+/// record are on the website straight away.
+///
+/// Autosave is paused (`save-off`) and the world flushed (`save-all flush`)
+/// so the region files hold still while they are zipped, then saving is
+/// turned back on, whatever happened. The server can still write a chunk it
+/// unloads in that time, so this is a snapshot, not the last word: the
+/// restart that ends the season zips the final world, with the server
+/// stopped, and replaces it (`rearchive` in [`run`]).
+///
+/// `replace`: this season was archived early already; archive it again.
+/// The queued season end is marked as archived before anything is
+/// published, so the restart knows the download is its own to replace.
+pub async fn run_archive(
+    state: actix_web::web::Data<crate::AppState>,
+    job: Job,
+    request: EndRequest,
+    by: String,
+    replace: bool,
+) {
+    let result = archive_steps(&state, &job, &request, &by, replace).await;
+    if let Err(e) = &result {
+        log::error!("season: archiving season {} early failed: {e}", request.season);
+    } else {
+        log::info!("season: season {} archived early by {by}; the server keeps running", request.season);
+    }
+    finish(&job, result.err());
+}
+
+/// Why the world can't be archived with the server as it is now, if it
+/// can't: a running server is only zipped once it has saved, over RCON.
+pub async fn early_archive_blocker(state: &crate::AppState) -> Option<String> {
+    if crate::console::software::is_running() {
+        return Some(
+            "The server software is being updated, so the world can't be archived now; use Archive now once \
+             that has finished."
+                .to_string(),
+        );
+    }
+    match control::status(&state.config.control_dir).await {
+        ServerState::Unknown => Some(
+            "Server control isn't reporting the server's state, so the world can't be archived safely now; \
+             it is archived at the restart."
+                .to_string(),
+        ),
+        ServerState::Running if !state.rcon.is_configured() => Some(
+            "RCON isn't configured, so the running server can't be told to save first; the world is \
+             archived at the restart."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+async fn archive_steps(
+    state: &crate::AppState,
+    job: &Job,
+    request: &EndRequest,
+    by: &str,
+    replace: bool,
+) -> Result<(), String> {
+    let cfg = state.config.clone();
+
+    set_stage(job, "check");
+    let plan = {
+        let cfg = cfg.clone();
+        tokio::task::spawn_blocking(move || plan(&cfg))
+            .await
+            .map_err(|e| format!("The check failed: {e}"))??
+    };
+    if plan.season != request.season {
+        return Err(format!(
+            "ServerSideUtils now reports season {}, not {}. Nothing was archived.",
+            plan.season, request.season
+        ));
+    }
+    if !replace && (plan.zip_exists || plan.record_exists) {
+        return Err(format!("Season {} already has a download or archive record, so nothing was done", plan.season));
+    }
+    if !plan.enough_space {
+        return Err("There isn't enough free disk space for the zip".to_string());
+    }
+    if let Some(why) = early_archive_blocker(state).await {
+        return Err(why);
+    }
+    let pause = control::status(&cfg.control_dir).await == ServerState::Running;
+    {
+        let mut p = locked(job);
+        p.bytes_total = plan.bytes;
+        p.files_total = plan.files;
+    }
+
+    set_stage(job, "save");
+    if pause {
+        state
+            .rcon
+            .execute("save-off")
+            .await
+            .map_err(|e| format!("Autosave couldn't be paused ({}). Nothing was archived.", e.user_message()))?;
+        if let Err(e) = state.rcon.execute_within("save-all flush", crate::rcon::SLOW_COMMAND_TIMEOUT).await {
+            resume_saving(state, job).await;
+            return Err(format!("The world couldn't be saved ({}). Nothing was archived.", e.user_message()));
+        }
+    } else {
+        note(job, "The server is stopped, so the world was zipped as it is on disk");
+    }
+
+    set_stage(job, "zip");
+    let tmp = Path::new(&cfg.seasons_path).join(format!(".{}.{}.partial", plan.zip_name, uuid::Uuid::new_v4().simple()));
+    let zipped = {
+        let (items, tmp, job) = (plan.items.clone(), tmp.clone(), job.clone());
+        tokio::task::spawn_blocking(move || {
+            let (size, written) = write_zip(&items, &tmp, &job).map_err(|e| format!("Zipping failed: {e}"))?;
+            verify_zip(&tmp, &written)?;
+            Ok::<u64, String>(size)
+        })
+        .await
+        .map_err(|e| format!("Zipping failed: {e}"))
+        .and_then(|r| r)
+    };
+
+    set_stage(job, "resume");
+    if pause {
+        resume_saving(state, job).await;
+    }
+    let size = zipped.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("{e}. Nothing was archived.")
+    })?;
+
+    // Marked before anything is published: a restart that finds the mark
+    // replaces whatever of this archive made it out.
+    let mut queued = match super::pending::read(&cfg.season_pending_path).await {
+        Ok(Some(queued)) if queued.request.season == plan.season => queued,
+        Ok(_) => {
+            let _ = fs::remove_file(&tmp);
+            return Err("The queued season end was removed meanwhile, so nothing was archived".to_string());
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{e}, so nothing was archived"));
+        }
+    };
+    let before = queued.archived.take();
+    queued.archived = Some(super::pending::EarlyArchive { at: chrono::Utc::now(), by: by.to_string(), size });
+    if let Err(e) = super::pending::write(&cfg.season_pending_path, &queued).await {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("The queued season end couldn't be updated ({e}), so nothing was archived"));
+    }
+
+    if let Err(e) = record_and_publish(&cfg, job, &plan, request, by, &tmp, size, replace) {
+        // Put back as it was: unmarked if nothing of an early archive is out
+        // (the restart archives as usual), or the earlier archive's mark.
+        queued.archived = before;
+        if let Err(w) = super::pending::write(&cfg.season_pending_path, &queued).await {
+            log::warn!("season: couldn't put back the queued season end's archive mark: {w}");
+        }
+        return Err(e);
+    }
+    note(job, "Players keep playing; the restart that ends the season replaces this with the final world");
+    Ok(())
+}
+
+/// `save-on`, tried twice. Failing that, the job says what to do.
+async fn resume_saving(state: &crate::AppState, job: &Job) {
+    let mut last = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        match state.rcon.execute("save-on").await {
+            Ok(_) => return,
+            Err(e) => last = Some(e.user_message()),
+        }
+    }
+    let why = last.unwrap_or_default();
+    log::error!("season: autosave couldn't be turned back on: {why}");
+    note(job, format!("Autosave couldn't be turned back on ({why}). Run save-on in the Console now."));
+}
+
 /// Ask the sidecar to start or stop the server and wait for its verdict.
 pub(crate) async fn power(state: &crate::AppState, action: PowerAction, timeout: std::time::Duration) -> Result<(), String> {
     let id = control::new_job_id();
@@ -684,15 +1027,18 @@ async fn stop_server(state: &crate::AppState, job: &Job, season: u32) -> Result<
 /// Carry out the end of the season. Errors are written to the job.
 /// `leave_stopped` leaves the server down at the end, for a job standing in
 /// for a Stop; a failure still starts it again if this job stopped it.
+/// `rearchive`: the world was archived early (see [`run_archive`]), and the
+/// final world replaces that download and updates its record.
 pub async fn run(
     state: actix_web::web::Data<crate::AppState>,
     job: Job,
     request: EndRequest,
     by: String,
     leave_stopped: bool,
+    rearchive: bool,
 ) {
     let mut stopped_by_us = false;
-    let result = run_steps(&state, &job, request, &by, leave_stopped, &mut stopped_by_us).await;
+    let result = run_steps(&state, &job, request, &by, leave_stopped, rearchive, &mut stopped_by_us).await;
     let result = match result {
         Err(e) if stopped_by_us => {
             // Whatever failed, the server does not stay down because of it.
@@ -721,6 +1067,7 @@ async fn run_steps(
     request: EndRequest,
     by: &str,
     leave_stopped: bool,
+    rearchive: bool,
     stopped_by_us: &mut bool,
 ) -> Result<(), String> {
     let cfg = state.config.clone();
@@ -739,10 +1086,12 @@ async fn run_steps(
             plan.season, request.season
         ));
     }
-    if plan.zip_exists {
+    // An early archive of this season is replaced by the final world; any
+    // other download or record for it is left alone.
+    if plan.zip_exists && !rearchive {
         return Err(format!("{} already exists, so nothing was done", plan.zip_name));
     }
-    if plan.record_exists {
+    if plan.record_exists && !rearchive {
         return Err(format!("Season {} already has an archive record, so nothing was done", plan.season));
     }
     if !plan.enough_space {
@@ -811,78 +1160,7 @@ async fn run_steps(
         }
     };
 
-    set_stage(job, "record");
-    let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut mods: Vec<ModEntry> = plan.mods.iter().map(ModEntry::from).collect();
-    archive::sort_mods(&mut mods);
-    let input = archive::ArchiveInput {
-        season: plan.season,
-        theme: plan.theme.clone(),
-        started: request.started,
-        ended: request.ended,
-        minecraft_version: plan.minecraft.clone(),
-        has_world: true,
-        world_url: None,
-        mods,
-        additional_info: request.additional_info,
-    };
-    // The same validation a hand-made record gets.
-    let input = match archive::validate(&input) {
-        Ok(input) => input,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("The archive record was refused ({e}). Nothing was changed."));
-        }
-    };
-    let store = ArchiveStore::new(&cfg.archives_dir, &cfg.seasons_path);
-    let mut world = store.world_for(plan.season);
-    world.size = Some(size);
-    let record = Archive {
-        schema: archive::SCHEMA,
-        season: input.season,
-        theme: input.theme,
-        started: input.started,
-        ended: input.ended,
-        minecraft_version: input.minecraft_version,
-        world: Some(world),
-        mods: input.mods,
-        additional_info: input.additional_info,
-        created_at: stamp.clone(),
-        created_by: by.to_string(),
-        updated_at: stamp,
-        updated_by: by.to_string(),
-    };
-    let stored = {
-        let (store, record) = (ArchiveStore::new(&cfg.archives_dir, &cfg.seasons_path), record.clone());
-        tokio::task::spawn_blocking(move || store.create(&record)).await
-    };
-    if !matches!(stored, Ok(Ok(()))) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "The archive record couldn't be written ({}). Nothing was changed.",
-            match stored {
-                Ok(Err(e)) => format!("{e:?}"),
-                Err(e) => e.to_string(),
-                Ok(Ok(())) => unreachable!(),
-            }
-        ));
-    }
-
-    set_stage(job, "publish");
-    let target = content.join(&plan.zip_name);
-    if let Err(e) = archive::publish(&tmp, &target, true) {
-        let _ = fs::remove_file(&tmp);
-        let _ = store.remove_new(plan.season);
-        return Err(match e.kind() {
-            io::ErrorKind::AlreadyExists => format!("{} appeared while zipping; it was left alone. Nothing was changed.", plan.zip_name),
-            _ => format!("The zip couldn't be published ({e}). Nothing was changed."),
-        });
-    }
-    {
-        let mut p = locked(job);
-        p.zip_url = Some(plan.zip_url.clone());
-        p.record_url = Some(plan.record_url.clone());
-    }
+    record_and_publish(&cfg, job, &plan, &request, by, &tmp, size, rearchive)?;
     // From here the season is archived; a failure below leaves the old world
     // in place, and says so.
     let archived = format!("Season {} is archived, but the new world wasn't set up:", plan.season);
@@ -1133,7 +1411,7 @@ mod tests {
         assert!(verify_zip(&tmp, &written[1..]).is_err(), "so is an extra file");
         let p = locked(&job).clone();
         assert_eq!(p.bytes_done, plan.bytes);
-        assert!((p.percent - stage_base(3)).abs() < 0.01, "the zip stage ends full");
+        assert!((p.percent - stage_base(STAGES, 3)).abs() < 0.01, "the zip stage ends full");
         finish(&job, None);
 
         let mut zip = zip::ZipArchive::new(File::open(&tmp).unwrap()).unwrap();
