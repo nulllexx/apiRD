@@ -182,6 +182,10 @@ pub struct PublicMod {
     pub url: String,
     /// Players need it, but the server doesn't run it.
     pub client_only: bool,
+    /// Of the jar, in lowercase hex, so a download can be checked. Absent
+    /// only if the jar couldn't be read just now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// What the download page shows.
@@ -231,8 +235,9 @@ pub fn public_list(cfg: &AppConfig) -> Result<PublicList, String> {
     let (needed, left_out) = needed(cfg)?;
     let mods: Vec<PublicMod> = needed
         .into_iter()
-        .map(|(name, version, file, size, client_only, _)| PublicMod {
+        .map(|(name, version, file, size, client_only, path)| PublicMod {
             url: format!("{FILES_URL}/{}", urlencoding::encode(&file)),
+            sha256: jar_sha256(&path),
             name,
             version,
             file,
@@ -251,6 +256,43 @@ pub fn public_list(cfg: &AppConfig) -> Result<PublicList, String> {
         left_out,
         mods,
     })
+}
+
+/// The SHA-256 of the jar at `path`, remembered until its size or modified
+/// time changes: the list is asked for on every visit and every game launch,
+/// and hashing every jar each time would read the whole pack.
+fn jar_sha256(path: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    static CACHE: Mutex<Option<HashMap<PathBuf, (u64, u128, String)>>> = Mutex::new(None);
+    let meta = fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let stamp = (meta.len(), modified);
+    if let Some((_, _, sha)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|c| c.get(path))
+        .filter(|(len, m, _)| (*len, *m) == stamp)
+    {
+        return Some(sha.clone());
+    }
+    let mut file = open_regular(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    let sha: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    // Jars that are gone aren't kept.
+    cache.retain(|p, _| p.exists());
+    cache.insert(path.to_path_buf(), (stamp.0, stamp.1, sha.clone()));
+    Some(sha)
 }
 
 /// The jar for `file`, if players need it. Anything else -- a server-only mod,
@@ -435,6 +477,10 @@ mod tests {
         assert_eq!(list.mods.len(), 3);
         assert_eq!(list.left_out, 1);
         assert_eq!(list.mods[0].url, "/api/season/mods/files/create-6.0.6.jar");
+        let bytes = fs::read(Path::new(&cfg.mods_dir).join("create-6.0.6.jar")).unwrap();
+        let expected: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(list.mods[0].sha256.as_deref(), Some(expected.as_str()), "each jar's hash is listed");
+        assert_eq!(public_list(&cfg).unwrap().mods[0].sha256, list.mods[0].sha256, "and the same from the cache");
     }
 
     #[test]
