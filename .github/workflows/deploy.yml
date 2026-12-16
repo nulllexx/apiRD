@@ -5,8 +5,9 @@ on:
     branches:
       - main  # or master, adjust as needed
     paths-ignore:
-      - 'README.md'
-      - 'LICENSE'
+      - '**.md'
+      - 'LICENSE*'
+      - '**/.gitignore'
 
 env:
   REGISTRY: ghcr.io
