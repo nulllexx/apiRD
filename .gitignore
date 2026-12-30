@@ -10,3 +10,4 @@ src/src/games/*
 .env
 *.pub
 id_github_actions
+/api-rd-macos-arm64.tar.gz

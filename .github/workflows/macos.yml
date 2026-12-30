@@ -1,0 +1,33 @@
+name: Apple silicon build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'LICENSE*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select native Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build and verify native release
+        run: bash scripts/build-macos.sh
+      - name: Test native Minecraft controller
+        run: cargo test --release --locked --manifest-path src/Cargo.toml --bin mc-control
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-rd-macos-arm64-${{ github.sha }}
+          path: api-rd-macos-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 14

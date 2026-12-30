@@ -193,3 +193,9 @@ For production purposes, we use a GitHub actions workflow that builds the Docker
 ---
 
 *Maintained by RainDrippy*
+
+## Apple silicon release
+
+Run `bash scripts/build-macos.sh` on an ARM64 Mac with stable Rust and the Xcode command line tools to create `api-rd-macos-arm64.tar.gz`. The Apple silicon build workflow also publishes this archive on main pushes and manual runs. Extract it with `tar -xzf api-rd-macos-arm64.tar.gz` in a fresh directory. Linux Docker deployment remains independent.
+
+The archive includes api-rd, mc-control and the private pages. Set PRIVATE_DIR to the extracted private directory. See [Minecraft setup](deploy/macos/README.md) for Java and launchd.
