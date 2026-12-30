@@ -9,11 +9,13 @@ use std::env;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     MissingOrEmpty(&'static str),
+    InvalidBindAddress,
 }
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ConfigError::InvalidBindAddress => write!(f, "BIND_ADDRESS must be an IPv4 or IPv6 address"),
             ConfigError::MissingOrEmpty(key) => {
                 write!(f, "required environment variable {key} is missing or empty")
             }
@@ -31,6 +33,7 @@ pub struct AppConfig {
     pub db_password: String,
     pub db_name: String,
     pub jwt_secret: String,
+    pub bind_address: std::net::IpAddr,
     pub port: u16,
     pub upload_tmp: String,
     pub storage_base: String,
@@ -239,6 +242,11 @@ impl AppConfig {
             db_password: required("DB_PASSWORD")?,
             db_name: required("DB_NAME")?,
             jwt_secret: required("JWT_SECRET")?,
+            bind_address: get("BIND_ADDRESS")
+                .unwrap_or_else(|| "0.0.0.0".into())
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError::InvalidBindAddress)?,
             port: port("PORT", 5000),
             upload_tmp: optional("UPLOAD_TMP", "data/uploads"),
             storage_base: optional(
@@ -423,6 +431,7 @@ mod tests {
         // Optional vars fall back to their documented defaults.
         assert_eq!(cfg.db_port, 3306);
         assert_eq!(cfg.port, 5000);
+        assert_eq!(cfg.bind_address.to_string(), "0.0.0.0");
         assert_eq!(cfg.content_path, "content");
         assert_eq!(cfg.private_dir, "private");
     }
@@ -469,6 +478,21 @@ mod tests {
             AppConfig::build(lookup(&pairs)),
             Err(ConfigError::MissingOrEmpty("DB_PASSWORD"))
         ));
+    }
+
+    #[test]
+    fn bind_address_accepts_loopback_and_rejects_bad_overrides() {
+        for ip in ["127.0.0.1", "::1"] {
+            let mut vars = required_pairs();
+            vars.push(("BIND_ADDRESS", ip));
+            let cfg = AppConfig::build(lookup(&vars)).unwrap();
+            assert_eq!(cfg.bind_address.to_string(), ip);
+        }
+        for bad in ["", "localhost:5000", "bogus"] {
+            let mut vars = required_pairs();
+            vars.push(("BIND_ADDRESS", bad));
+            assert!(matches!(AppConfig::build(lookup(&vars)), Err(ConfigError::InvalidBindAddress)));
+        }
     }
 
     #[test]

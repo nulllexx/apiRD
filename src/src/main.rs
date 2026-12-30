@@ -14,7 +14,7 @@ async fn main() -> std::io::Result<()> {
     env_logger::init();
 
     let config = AppConfig::from_env();
-    let port = config.port;
+    let address = std::net::SocketAddr::new(config.bind_address, config.port);
 
     // `Files` refuses to mount a directory that does not exist, and it does so
     // once per worker thread — the eight identical "Specified path is not a
@@ -140,11 +140,9 @@ async fn main() -> std::io::Result<()> {
         }
     });
 
-    log::info!("Server is running on port {}", port);
-
     let rate_limiter = web::Data::new(middleware::rate_limit::RateLimiter::new(500, 60));
 
-    HttpServer::new(move || {
+    let server = HttpServer::new(move || {
         let cors = Cors::default()
             .allowed_origin(&config.cors_origin)
             .supports_credentials()
@@ -163,9 +161,9 @@ async fn main() -> std::io::Result<()> {
                     .show_files_listing(),
             )
     })
-    .bind(format!("0.0.0.0:{}", port))?
-    .run()
-    .await
+    .bind(address)?;
+    log::info!("Listening on {address}");
+    server.run().await
 }
 
 async fn run_auto_unban(pool: &MySqlPool) -> Result<(), sqlx::Error> {

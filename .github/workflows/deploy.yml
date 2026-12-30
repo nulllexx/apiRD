@@ -1,6 +1,10 @@
-name: Build and Deploy apiRD
+name: apiRD CI and release
+
+# The LAN deployment service pulls successful main revisions by SHA.
+# Set LEGACY_LINUX_DEPLOY to true only when reverting to the old server.
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main  # or master, adjust as needed
@@ -147,6 +151,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   deploy:
+    if: vars.LEGACY_LINUX_DEPLOY == 'true'
     needs: build-and-push
     runs-on: ubuntu-latest
     steps:

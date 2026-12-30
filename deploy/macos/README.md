@@ -40,3 +40,9 @@ RCON_ADDRESS=127.0.0.1:29875
 - The API retains its save-all flush step. The controller sends stop over RCON with stdin fallback and waits up to 180 seconds for exit. On failure it reports an error and does not start a replacement. Check control/controller.log and Java logs before retrying. Queue commands older than 60 seconds expire. Stats and status older than 30 seconds are treated as unavailable during long operations.
 - Before maintenance, stop Minecraft from the panel and verify control/status says stopped. Then run `sudo launchctl bootout system/ro.raindrippy.mc-control`. A stale control/java.active marker blocks startup after an unclean exit. Check processes, ports and world integrity before manually clearing it. Never clear this file while a JVM may still be using the world.
 - Test the worker locally with `cargo test --manifest-path src/Cargo.toml --locked --bin mc-control`. Tests use disposable stand-ins for Java and require no live server.
+
+## API listener for a private Mac preview
+
+Set BIND_ADDRESS=127.0.0.1 and PORT=15000 in the API's environment. With no override the Linux-compatible default is 0.0.0.0:5000. BIND_ADDRESS takes a literal IPv4 or IPv6 address. Invalid or empty overrides prevent startup.
+
+Point the preview nginx API and protected page routes at http://127.0.0.1:15000 and leave the public Linux nginx configuration unchanged. Keep CONTROL_DIR, MINECRAFT_SERVER_DIR, RCON_ADDRESS and RCON_PASSWORD consistent with the preview controller. Set PUBLIC_SITE_URL and CORS_ORIGIN to the browser's local origin. Rewrite the production login redirects on the preview proxy. Verify /api/status/status through both listeners and check that /api/admin/console/power/status rejects anonymous requests.
