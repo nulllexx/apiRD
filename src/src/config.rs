@@ -51,8 +51,7 @@ pub struct AppConfig {
     /// RCON password. Empty disables the console's command box rather than
     /// failing startup, so an existing deployment keeps booting without it.
     pub rcon_password: String,
-    /// Shared directory used to reach the `mc-control` sidecar, which holds the
-    /// Docker socket so this container does not have to.
+    /// Shared queue, status and results for the Minecraft controller.
     pub control_dir: String,
     /// Where fetched item textures are kept. Must survive a container restart
     /// or every deploy re-fetches the whole set.
@@ -216,6 +215,10 @@ impl AppConfig {
                 _ => default.to_string(),
             }
         };
+        let server_root = optional("MINECRAFT_SERVER_DIR", "/mcserver");
+        let server_path = |key: &str, relative: &str| {
+            optional(key, &format!("{}/{}", server_root.trim_end_matches('/'), relative))
+        };
         // Optional numeric port, ignoring unparseable values.
         let port = |key: &str, default: u16| -> u16 {
             get(key).and_then(|p| p.parse().ok()).unwrap_or(default)
@@ -243,21 +246,12 @@ impl AppConfig {
                 "/usr/share/nginx/html/raindrippy/projects/public",
             ),
             public_url_base: optional("PUBLIC_URL_BASE", "/raindrippy/projects/public"),
-            minecraft_skin_path: optional(
-                "MINECRAFT_SKIN_PATH",
-                "/mcserver/plugins/SkinsRestorer/skins",
-            ),
-            authed_players_path: optional("AUTHED_PLAYERS_PATH", "/mcserver/authedPlayers.json"),
-            player_count_path: optional("PLAYER_COUNT_PATH", "/mcserver/plrCount.json"),
-            server_properties_path: optional(
-                "SERVER_PROPERTIES_PATH",
-                "/mcserver/server.properties",
-            ),
-            minecraft_log_path: optional("MINECRAFT_LOG_PATH", "/mcserver/logs/latest.log"),
-            minecraft_stdout_path: optional(
-                "MINECRAFT_STDOUT_PATH",
-                "/mcserver/logs/console.log",
-            ),
+            minecraft_skin_path: server_path("MINECRAFT_SKIN_PATH", "plugins/SkinsRestorer/skins"),
+            authed_players_path: server_path("AUTHED_PLAYERS_PATH", "authedPlayers.json"),
+            player_count_path: server_path("PLAYER_COUNT_PATH", "plrCount.json"),
+            server_properties_path: server_path("SERVER_PROPERTIES_PATH", "server.properties"),
+            minecraft_log_path: server_path("MINECRAFT_LOG_PATH", "logs/latest.log"),
+            minecraft_stdout_path: server_path("MINECRAFT_STDOUT_PATH", "logs/console.log"),
             console_backlog_lines: count("CONSOLE_BACKLOG_LINES", 500),
             rcon_address: optional("RCON_ADDRESS", "127.0.0.1:29875"),
             rcon_password: get("RCON_PASSWORD").unwrap_or_default(),
@@ -267,8 +261,8 @@ impl AppConfig {
                 "/home/useradmin/api/mainapi/data/item-textures",
             ),
             minecraft_assets_version: optional("MINECRAFT_ASSETS_VERSION", "1.21.1"),
-            mods_dir: optional("MODS_DIR", "/mcserver/mods"),
-            minecraft_server_dir: optional("MINECRAFT_SERVER_DIR", "/mcserver"),
+            mods_dir: server_path("MODS_DIR", "mods"),
+            minecraft_server_dir: server_root.clone(),
             server_files_deny: get("SERVER_FILES_DENY").map(|v| patterns(&v)).unwrap_or_default(),
             server_files_readonly: get("SERVER_FILES_READONLY")
                 .map(|v| patterns(&v))
@@ -294,14 +288,8 @@ impl AppConfig {
                 "SEASONS_PATH",
                 "/usr/share/nginx/html/raindrippy/content",
             ),
-            season_info_path: optional(
-                "SEASON_INFO_PATH",
-                "/mcserver/plugins/ServerSideUtils/season.json",
-            ),
-            season_override_path: optional(
-                "SEASON_OVERRIDE_PATH",
-                "/mcserver/plugins/ServerSideUtils/season-override.json",
-            ),
+            season_info_path: server_path("SEASON_INFO_PATH", "plugins/ServerSideUtils/season.json"),
+            season_override_path: server_path("SEASON_OVERRIDE_PATH", "plugins/ServerSideUtils/season-override.json"),
             season_pending_path: optional(
                 "SEASON_PENDING_PATH",
                 "/home/useradmin/api/mainapi/data/season-end-pending.json",
@@ -310,12 +298,9 @@ impl AppConfig {
                 "RESTART_SCHEDULE_PATH",
                 "/home/useradmin/api/mainapi/data/restart-schedule.json",
             ),
-            economy_path: optional(
-                "ECONOMY_PATH",
-                "/mcserver/plugins/ServerSideUtils/economy.json",
-            ),
+            economy_path: server_path("ECONOMY_PATH", "plugins/ServerSideUtils/economy.json"),
             archives_dir: optional("ARCHIVES_DIR", "/usr/share/nginx/html/archives"),
-            plugins_dir: optional("PLUGINS_DIR", "/mcserver/plugins"),
+            plugins_dir: server_path("PLUGINS_DIR", "plugins"),
             mod_staging_dir: optional(
                 "MOD_STAGING_DIR",
                 "/home/useradmin/api/mainapi/data/next-season-mods",
@@ -336,7 +321,7 @@ impl AppConfig {
                 "WORLD_SNAPSHOT_DIR",
                 "/home/useradmin/api/mainapi/data/world-snapshots",
             ),
-            software_jar_path: optional("SOFTWARE_JAR_PATH", "/mcserver/software.jar"),
+            software_jar_path: server_path("SOFTWARE_JAR_PATH", "software.jar"),
             software_dir: optional(
                 "SOFTWARE_DIR",
                 "/home/useradmin/api/mainapi/data/server-software",
@@ -510,6 +495,17 @@ mod tests {
         pairs.push(("CONTENT_PATH", "/srv/content"));
         let cfg = AppConfig::build(lookup(&pairs)).unwrap();
         assert_eq!(cfg.content_path, "/srv/content");
+    }
+
+    #[test]
+    fn native_paths_follow_the_server_root_unless_overridden() {
+        let mut pairs = required_pairs();
+        pairs.push(("MINECRAFT_SERVER_DIR", "/Users/Shared/Server/minecraft/"));
+        pairs.push(("MODS_DIR", "/external/mods"));
+        let cfg = AppConfig::build(lookup(&pairs)).unwrap();
+        assert_eq!(cfg.minecraft_stdout_path, "/Users/Shared/Server/minecraft/logs/console.log");
+        assert_eq!(cfg.software_jar_path, "/Users/Shared/Server/minecraft/software.jar");
+        assert_eq!(cfg.mods_dir, "/external/mods");
     }
 
     #[test]

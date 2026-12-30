@@ -1,5 +1,6 @@
 [package]
 name = "api-rd"
+default-run = "api-rd"
 version = "1.0.0"
 edition = "2021"
 

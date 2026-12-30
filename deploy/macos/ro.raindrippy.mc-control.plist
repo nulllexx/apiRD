@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ro.raindrippy.mc-control</string>
+  <key>UserName</key><string>minecraft</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/local/libexec/mc-control</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CONTROL_DIR</key><string>/Users/Shared/Server/control</string>
+    <key>MINECRAFT_SERVER_DIR</key><string>/Users/Shared/Server/minecraft</string>
+    <key>JAVA_BIN</key><string>/opt/homebrew/opt/openjdk@21/bin/java</string>
+    <key>RCON_ADDRESS</key><string>127.0.0.1:29875</string>
+    <key>RCON_PASSWORD_FILE</key><string>/Users/Shared/Server/secrets/rcon-password</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>240</integer>
+  <key>ThrottleInterval</key><integer>15</integer>
+  <key>StandardErrorPath</key><string>/Users/Shared/Server/control/controller.log</string>
+</dict>
+</plist>

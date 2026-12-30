@@ -13,6 +13,17 @@ apiRD is the official repository for the RainDrippy backend API. It manages a lo
 - Auth: JWT
 - Deployment: Docker & Docker Compose
 
+## Minecraft control
+
+Both deployments use the same API and admin panel. Choose one controller per world by starting the corresponding service.
+
+| Platform | Controller | API configuration |
+| --- | --- | --- |
+| Linux | The [Compose mc-control service](docker-compose.yml) manages the minecraft container. Only the controller mounts the Docker socket. | Keep the defaults `CONTROL_DIR=/control` and `MINECRAFT_SERVER_DIR=/mcserver`. |
+| macOS | The [native mc-control LaunchDaemon](deploy/macos/README.md) runs Java 21 directly. | Set `CONTROL_DIR=/Users/Shared/Server/control` and `MINECRAFT_SERVER_DIR=/Users/Shared/Server/minecraft` for both processes. |
+
+The Linux deployment workflow starts the Compose controller. The macOS setup is separate. During migration, give each controller its own queue and test on a copy of the world. Stop the source before transferring ownership of the live world.
+
 ## Access control
 Staff access is roles-based (`src/src/access/`). A **role** is a named set of permissions (`console.command`, `users.moderate`, …); an account can hold several roles. Roles are managed in the admin panel's **Roles** tab or under `/api/admin/access/*`.
 

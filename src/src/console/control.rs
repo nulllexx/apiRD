@@ -1,15 +1,6 @@
-//! Container lifecycle control, brokered through the `mc-control` sidecar.
-//!
-//! The API container deliberately has no access to the Docker socket: an RCE
-//! here would otherwise be root on the host, since `/containers/create` accepts
-//! arbitrary bind mounts. Instead the sidecar holds the socket and accepts only
-//! three fixed verbs, matched against an allowlist in its shell loop. The worst
-//! an attacker can do through this channel is start, stop or restart the
-//! Minecraft container.
-//!
-//! Transport is a spool directory on a shared volume rather than a FIFO —
-//! writing a file never blocks, so a sidecar that is down or restarting cannot
-//! wedge an API worker.
+//! Minecraft lifecycle control through an atomic file queue. Both the native
+//! Java supervisor and the Linux Compose worker implement this protocol.
+//! Neither requires the API to have direct process management privileges.
 
 use std::path::{Path, PathBuf};
 
@@ -121,7 +112,16 @@ pub async fn request(
 /// A missing or unreadable status file is `Unknown` rather than an error: the
 /// sidecar may simply not have run its first poll yet.
 pub async fn status(control_dir: &str) -> ServerState {
-    match tokio::fs::read_to_string(status_path(control_dir)).await {
+    let path = status_path(control_dir);
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return ServerState::Unknown;
+    };
+    if meta.modified().ok().and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() > 30)
+    {
+        return ServerState::Unknown;
+    }
+    match tokio::fs::read_to_string(path).await {
         Ok(contents) => ServerState::parse(&contents),
         Err(_) => ServerState::Unknown,
     }
@@ -356,6 +356,18 @@ mod tests {
             status(&missing.to_string_lossy()).await,
             ServerState::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn stale_status_cannot_authorize_offline_world_edits() {
+        let dir = std::env::temp_dir().join(format!("apird-stale-{}", new_job_id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("status");
+        std::fs::write(&path, "stopped").unwrap();
+        std::fs::File::options().write(true).open(path).unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(status(dir.to_str().unwrap()).await, ServerState::Unknown);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
